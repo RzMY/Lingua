@@ -11,7 +11,7 @@
 ``python -m pipeline analyze`` (见 :mod:`pipeline.cli`)。
 """
 
-__version__ = "2.0.0"
+__version__ = "2.0.1"
 GENERATOR = f"lingua-pipeline/{__version__}"
 #: track.json 的契约版本. 2 起自描述语言信息 (``lang`` 块), 层名改为 read/roman。
 SCHEMA_VERSION = 2

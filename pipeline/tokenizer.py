@@ -19,13 +19,15 @@ from pathlib import Path
 from .kana import expand_choon, furigana_for, is_all_kana, kana_to_romaji, to_katakana
 from .pos import classify, pos_chain
 
-# UniDic 特征列下标 (unidic-cwj/csj 2.x); unidic-lite 只有前 17 列, 取值时做长度保护
+# UniDic 各版共用的特征列下标
 _F_POS1, _F_POS2, _F_POS3, _F_POS4 = 0, 1, 2, 3
 _F_CTYPE, _F_CFORM = 4, 5
 _F_LFORM, _F_LEMMA = 6, 7
 _F_PRON = 9
 _F_GOSHU = 12
-_F_KANA = 20
+# 26 列的 unidic-lite 在下标 20 存的是 formBase, 会把「食べ」读成「タベル」。
+# 17 列的旧词典没有 kana, 未知布局也回退到共用的 pron。
+_KANA_BY_FIELD_COUNT = {26: 17, 29: 20}
 
 
 @dataclass(slots=True)
@@ -152,7 +154,8 @@ class JapaneseTokenizer:
     @staticmethod
     def _reading(fields: list[str], surface: str) -> str:
         """出现形的片假名读音."""
-        kana = _cell(fields, _F_KANA)
+        index = _KANA_BY_FIELD_COUNT.get(len(fields))
+        kana = _cell(fields, index) if index is not None else ""
         if kana:
             return kana
         pron = _cell(fields, _F_PRON)
