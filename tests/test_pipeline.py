@@ -25,7 +25,7 @@ from pipeline.inputs import Chunk, InputError  # noqa: E402
 from pipeline.langs import hangul, phon  # noqa: E402
 from pipeline.langs.base import Part, head_of  # noqa: E402
 from pipeline.merge import DisplayWord, merge_morphemes  # noqa: E402
-from pipeline.tokenizer import Morpheme, resolve_dicdir  # noqa: E402
+from pipeline.tokenizer import JapaneseTokenizer, Morpheme, resolve_dicdir  # noqa: E402
 
 
 def _ready(code: str) -> bool:
@@ -380,13 +380,36 @@ class MergeTest(unittest.TestCase):
         self.assertEqual(word.kana, "ハ")
 
 
+class UniDicReadingTest(unittest.TestCase):
+    """即使没安装 MeCab, 也要覆盖 Docker 和本地词典的不同列布局。"""
+
+    def test_lite_does_not_use_form_base(self):
+        fields = ["*"] * 26
+        fields[9], fields[17], fields[20] = "タベ", "タベ", "タベル"
+        self.assertEqual(JapaneseTokenizer._reading(fields, "食べ"), "タベ")
+        fields[17] = "*"
+        self.assertEqual(JapaneseTokenizer._reading(fields, "食べ"), "タベ")
+
+    def test_kana_takes_priority_over_pron_in_both_layouts(self):
+        for size, index in ((26, 17), (29, 20)):
+            with self.subTest(size=size):
+                fields = ["*"] * size
+                fields[9], fields[index] = "ワ", "ハ"
+                self.assertEqual(JapaneseTokenizer._reading(fields, "は"), "ハ")
+
+    def test_short_layout_falls_back_to_pron_then_surface(self):
+        fields = ["*"] * 17
+        fields[9] = "キョー"
+        self.assertEqual(JapaneseTokenizer._reading(fields, "今日"), "キョウ")
+        self.assertEqual(JapaneseTokenizer._reading([], "かな"), "カナ")
+
+
 @needs_mecab
 class TokenizerTest(unittest.TestCase):
     """真跑一次 MeCab: 上面的用例都用手搓形态素, 这里守住字典接线是否正确."""
 
     @classmethod
     def setUpClass(cls):
-        from pipeline.tokenizer import JapaneseTokenizer
         cls.tk = JapaneseTokenizer()
 
     def test_empty_text(self):
@@ -825,6 +848,23 @@ class AnalyzeJapaneseTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.track = run(JA_WORD_JSON, lang="ja")
+
+    def test_inflected_readings_with_and_without_merge(self):
+        text = "食べました。走っている。行かなかった。高かった。"
+        data = {"segments": [{"start": 0, "end": 8, "text": text}]}
+        for merge, expected in (
+            (True, [("食べました", "たべました"), ("走って", "はしって"),
+                    ("行かなかった", "いかなかった"), ("高かった", "たかかった")]),
+            (False, [("食べ", "たべ"), ("走っ", "はしっ"), ("行か", "いか"), ("高かっ", "たかかっ")]),
+        ):
+            with self.subTest(merge=merge):
+                track = run(data, lang="ja", merge_words=merge)
+                heads = [s["words"][0] for s in track["sentences"]]
+                self.assertEqual([(w["text"], w["read"]) for w in heads], expected)
+                self.assertEqual(heads[0]["lemma"], "食べる")
+                self.assertEqual(heads[0]["roman"], "tabemashita" if merge else "tabe")
+                if merge:
+                    self.assertEqual(heads[0]["parts"][0]["read"], "たべ")
 
     def test_meta_and_lang_block(self):
         t = self.track
