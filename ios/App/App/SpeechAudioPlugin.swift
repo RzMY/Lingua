@@ -25,11 +25,14 @@ final class SpeechAudioPlugin: CAPPlugin, CAPBridgedPlugin, AVAudioPlayerDelegat
 
     override func load() {
         let center = NotificationCenter.default
-        for name in [UIApplication.willResignActiveNotification, AVAudioSession.interruptionNotification] {
-            observers.append(center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
-                self?.finish(error: "发音已停止", code: "SPEECH_CANCELLED")
-            })
-        }
+        observers.append(center.addObserver(forName: UIApplication.willResignActiveNotification, object: nil, queue: .main) { [weak self] _ in
+            self?.finish(error: "发音已停止", code: "SPEECH_CANCELLED")
+        })
+        observers.append(center.addObserver(forName: AVAudioSession.interruptionNotification, object: nil, queue: .main) { [weak self] event in
+            // The end of an older interruption can arrive during a new utterance.
+            guard event.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt == AVAudioSession.InterruptionType.began.rawValue else { return }
+            self?.finish(error: "发音已停止", code: "SPEECH_CANCELLED")
+        })
         observers.append(center.addObserver(forName: AVAudioSession.routeChangeNotification, object: nil, queue: .main) { [weak self] event in
             if event.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt == AVAudioSession.RouteChangeReason.oldDeviceUnavailable.rawValue {
                 self?.finish(error: "音频输出已断开", code: "SPEECH_CANCELLED")
@@ -82,6 +85,9 @@ final class SpeechAudioPlugin: CAPPlugin, CAPBridgedPlugin, AVAudioPlayerDelegat
                 samples.append(value)
             }
             self.finish(error: "发音已替换", code: "SPEECH_CANCELLED")
+            #if DEBUG
+            NSLog("[LinguaPlayback] speech=externalPCM")
+            #endif
             self.job = id; self.pending = call; self.rate = Double(rate); self.channels = 1; self.samples = samples
             self.gain = call.getBool("muted") == true ? 0 : 1
             let watchdog = DispatchWorkItem { [weak self] in
@@ -104,6 +110,9 @@ final class SpeechAudioPlugin: CAPPlugin, CAPBridgedPlugin, AVAudioPlayerDelegat
             }
             self.finish(error: "发音已替换", code: "SPEECH_CANCELLED")
             self.job = id; self.pending = call; self.gain = call.getBool("muted") == true ? 0 : volume
+            #if DEBUG
+            NSLog("[LinguaPlayback] speech=speak")
+            #endif
             let utterance = AVSpeechUtterance(string: text)
             let lang = call.getString("lang") ?? "en-US"
             let voiceID = call.getString("voiceURI") ?? ""
@@ -183,6 +192,9 @@ final class SpeechAudioPlugin: CAPPlugin, CAPBridgedPlugin, AVAudioPlayerDelegat
             try PlaybackSession.activate()
             player = output
             guard output.play() else { throw SpeechPCM.Failure.invalidFormat }
+            #if DEBUG
+            NSLog("[LinguaPlayback] speech=playing")
+            #endif
             notifyListeners("stateChanged", data: ["id": id, "state": "playing"])
         } catch {
             finish(error: "原生发音播放失败，请重试或更换声音", code: "SPEECH_PLAYBACK")
@@ -191,6 +203,9 @@ final class SpeechAudioPlugin: CAPPlugin, CAPBridgedPlugin, AVAudioPlayerDelegat
 
     @objc func cancel(_ call: CAPPluginCall) {
         DispatchQueue.main.async {
+            #if DEBUG
+            NSLog("[LinguaPlayback] speech=cancel matched=%@", call.getString("id") == self.job ? "yes" : "no")
+            #endif
             // A late stop from an old card must never cancel its replacement.
             if call.getString("id") == self.job { self.finish(error: "发音已停止", code: "SPEECH_CANCELLED") }
             call.resolve()
@@ -215,6 +230,9 @@ final class SpeechAudioPlugin: CAPPlugin, CAPBridgedPlugin, AVAudioPlayerDelegat
         synth?.stopSpeaking(at: .immediate)
         samples.removeAll(keepingCapacity: false); rate = 0; channels = 0
         gain = 1
+        #if DEBUG
+        if call != nil { NSLog("[LinguaPlayback] speech=finish result=%@", error == nil ? "ok" : code) }
+        #endif
         if let error = error { call?.reject(error, code) } else { call?.resolve() }
         // Do not deactivate the shared session: the main lesson may immediately resume.
     }

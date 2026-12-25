@@ -56,7 +56,7 @@ final class AudioPlayerPlugin: CAPPlugin, CAPBridgedPlugin {
         CAPPluginMethod(name: "release", returnType: CAPPluginReturnPromise)
     ]
     private static weak var instance: AudioPlayerPlugin?
-    private var player: AVPlayer?
+    private(set) var player: AVPlayer?
     private var file: URL?, handle: FileHandle?
     private var session = "", title = ""
     private var expectedBytes = 0, writtenBytes = 0, revision = 0, serial = 0
@@ -72,13 +72,25 @@ final class AudioPlayerPlugin: CAPPlugin, CAPBridgedPlugin {
     private var timeObserver: Any?
     private var appActive = true
 
+    #if DEBUG
+    private func traceAudio(_ event: String) {
+        guard let player = player else { return }
+        let pos = String(format: "%.3f", player.currentTime().seconds)
+        let category = AVAudioSession.sharedInstance().category.rawValue
+        let wait = player.reasonForWaitingToPlay?.rawValue ?? "-"
+        let state = "rev=\(revision) serial=\(serial) desired=\(desiredPlaying) interrupted=\(interrupted) resume=\(resumeAfterInterruption)"
+        let actual = "status=\(player.timeControlStatus.rawValue) rate=\(player.rate) pos=\(pos) seeking=\(seeks.target != nil)"
+        NSLog("[LinguaPlayback] %@", "\(event) \(state) \(actual) wait=\(wait) category=\(category)")
+    }
+    #endif
+
     @objc func capabilities(_ call: CAPPluginCall) {
         call.resolve(["videoAudio": true])
     }
 
     static func clock(session: String) -> (position: Double, duration: Double, rate: Double, paused: Bool)? {
         guard let audio = instance, audio.session == session, audio.player?.currentItem?.status == .readyToPlay else { return nil }
-        return (audio.position, audio.duration, Double(audio.desiredRate), !audio.desiredPlaying || audio.interrupted || audio.waiting)
+        return (audio.position, audio.duration, Double(audio.desiredRate), audio.playbackPaused || audio.waiting)
     }
     private var duration: Double {
         let value = player?.currentItem?.duration.seconds ?? 0
@@ -89,17 +101,29 @@ final class AudioPlayerPlugin: CAPPlugin, CAPBridgedPlugin {
         return value.isFinite ? max(0, value) : 0
     }
     private var waiting: Bool { player?.timeControlStatus == .waitingToPlayAtSpecifiedRate }
+    // AVPlayer can pause independently of a bridge command. Keep the play intent
+    // for interruption recovery and in-flight seeks, but report a real stop to the UI.
+    private var playbackPaused: Bool {
+        guard desiredPlaying, !interrupted, !ended else { return true }
+        guard seeks.target == nil, let player = player, player.currentItem?.status == .readyToPlay else { return false }
+        return player.timeControlStatus == .paused && player.rate == 0
+    }
     private func snapshot() -> [String: Any] {
         serial += 1
         return ["session": session, "serial": serial, "revision": revision,
                 "position": position, "duration": duration, "rate": desiredRate,
-                "paused": !desiredPlaying || interrupted, "ended": ended,
+                "paused": playbackPaused, "ended": ended,
                 "waiting": waiting, "seeking": seeks.target != nil,
                 "ready": player?.currentItem?.status == .readyToPlay]
     }
     private func publish(_ event: String = "timeupdate") {
         guard !session.isEmpty else { return }
         var state = snapshot(); state["event"] = event
+        #if DEBUG
+        if event != "timeupdate" {
+            traceAudio("emit=\(event) paused=\(state["paused"] as? Bool ?? true)")
+        }
+        #endif
         if event != "timeupdate" || appActive { notifyListeners("stateChanged", data: state) }
         updateNowPlaying()
     }
@@ -217,6 +241,9 @@ final class AudioPlayerPlugin: CAPPlugin, CAPBridgedPlugin {
             let revision = call.getInt("revision") ?? 0
             guard revision > self.revision else { call.resolve(self.snapshot()); return }
             self.revision = revision
+            #if DEBUG
+            self.traceAudio("command=\(call.getString("action") ?? "-")")
+            #endif
             do {
                 switch call.getString("action") {
                 case "play": try self.play()
@@ -244,12 +271,20 @@ final class AudioPlayerPlugin: CAPPlugin, CAPBridgedPlugin {
                 default: call.reject("未知播放指令"); return
                 }
                 call.resolve(self.snapshot())
-            } catch { self.desiredPlaying = false; self.publish("pause"); call.reject(error.localizedDescription) }
+            } catch {
+                #if DEBUG
+                let ns = error as NSError
+                self.traceAudio("command.failed domain=\(ns.domain) code=\(ns.code)")
+                #endif
+                self.desiredPlaying = false; self.publish("pause"); call.reject(error.localizedDescription)
+            }
         }
     }
     private func play() throws {
         try PlaybackSession.activate()
-        interrupted = false; desiredPlaying = true; ended = false
+        // A successful activation supersedes an earlier interruption, even if its end is late.
+        interrupted = false; resumeAfterInterruption = false
+        desiredPlaying = true; ended = false
         if duration > 0 && position >= duration - 0.01 { seek(0) }
         else if seeks.target == nil { player?.playImmediately(atRate: desiredRate) }
         publish("play")
@@ -312,25 +347,45 @@ final class AudioPlayerPlugin: CAPPlugin, CAPBridgedPlugin {
             else { self.desiredPlaying = false; self.ended = true; self.publish("ended") }
         })
         notifications.append(center.addObserver(forName: AVAudioSession.interruptionNotification, object: nil, queue: .main) { [weak self] event in
-            guard let self = self, let type = event.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt else { return }
-            if type == AVAudioSession.InterruptionType.began.rawValue {
+            guard let self = self, self.player?.currentItem === item,
+                  let raw = event.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
+                  let type = AVAudioSession.InterruptionType(rawValue: raw) else { return }
+            let options = AVAudioSession.InterruptionOptions(rawValue: event.userInfo?[AVAudioSessionInterruptionOptionKey] as? UInt ?? 0)
+            #if DEBUG
+            let reason = event.userInfo?[AVAudioSessionInterruptionReasonKey] as? UInt
+            self.traceAudio("interruption=\(raw) options=\(options.rawValue) reason=\(reason.map(String.init) ?? "-")")
+            #endif
+            switch type {
+            case .began:
                 self.resumeAfterInterruption = self.desiredPlaying; self.interrupted = true
                 self.player?.pause(); self.publish("pause")
-            } else {
-                let options = AVAudioSession.InterruptionOptions(rawValue: event.userInfo?[AVAudioSessionInterruptionOptionKey] as? UInt ?? 0)
-                let resume = self.resumeAfterInterruption && options.contains(.shouldResume)
+            case .ended:
+                // An orphaned/duplicate end must never stop a newer play command.
+                guard self.interrupted else { return }
+                let resume = self.resumeAfterInterruption && self.desiredPlaying && options.contains(.shouldResume)
                 self.interrupted = false; self.resumeAfterInterruption = false
                 if resume { do { try self.play() } catch { self.pause() } } else { self.pause() }
+            @unknown default: return
             }
         })
         notifications.append(center.addObserver(forName: AVAudioSession.routeChangeNotification, object: nil, queue: .main) { [weak self] event in
-            if event.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt == AVAudioSession.RouteChangeReason.oldDeviceUnavailable.rawValue { self?.pause() }
+            guard let self = self, self.player?.currentItem === item,
+                  let reason = event.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt else { return }
+            #if DEBUG
+            self.traceAudio("route=\(reason)")
+            #endif
+            if reason == AVAudioSession.RouteChangeReason.oldDeviceUnavailable.rawValue { self.pause() }
         })
         let remote = MPRemoteCommandCenter.shared()
         func add(_ command: MPRemoteCommand, _ action: @escaping (MPRemoteCommandEvent) -> Void) {
             command.isEnabled = true
-            let target = command.addTarget { event in
-                DispatchQueue.main.async { action(event) }
+            let target = command.addTarget { [weak self] event in
+                DispatchQueue.main.async {
+                    #if DEBUG
+                    self?.traceAudio("remote=\(String(describing: type(of: event)))")
+                    #endif
+                    action(event)
+                }
                 return .success
             }
             remoteTargets.append((command, target))
@@ -339,7 +394,7 @@ final class AudioPlayerPlugin: CAPPlugin, CAPBridgedPlugin {
         add(remote.pauseCommand) { [weak self] _ in self?.pause() }
         add(remote.togglePlayPauseCommand) { [weak self] _ in
             guard let self = self else { return }
-            if self.desiredPlaying { self.pause() } else { do { try self.play() } catch { self.pause() } }
+            if self.playbackPaused { do { try self.play() } catch { self.pause() } } else { self.pause() }
         }
         add(remote.changePlaybackPositionCommand) { [weak self] event in
             if let event = event as? MPChangePlaybackPositionCommandEvent { self?.seek(event.positionTime) }
@@ -353,13 +408,14 @@ final class AudioPlayerPlugin: CAPPlugin, CAPBridgedPlugin {
     }
     private func updateNowPlaying() {
         guard player != nil else { return }
-        let key = "\(title)|\(Int(position))|\(desiredRate)|\(desiredPlaying)|\(interrupted)|\(waiting)|\(duration)"
+        let advancing = !playbackPaused && !waiting && seeks.target == nil
+        let key = "\(title)|\(Int(position))|\(desiredRate)|\(advancing)|\(duration)"
         if key == lastNowPlaying { return }
         lastNowPlaying = key
         MPNowPlayingInfoCenter.default().nowPlayingInfo = [MPMediaItemPropertyTitle: title,
             MPMediaItemPropertyArtist: "Lingua", MPMediaItemPropertyPlaybackDuration: duration,
             MPNowPlayingInfoPropertyElapsedPlaybackTime: position,
-            MPNowPlayingInfoPropertyPlaybackRate: desiredPlaying && !interrupted && !waiting ? desiredRate : 0]
+            MPNowPlayingInfoPropertyPlaybackRate: advancing ? desiredRate : 0]
     }
     private func cleanup() {
         readyTimeout?.cancel(); readyTimeout = nil
