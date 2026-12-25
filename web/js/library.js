@@ -1,18 +1,13 @@
 /**
  * 媒体库 —— 全部数据都在浏览器里, `audio` 为兼容旧数据保留的媒体存储名.
  *
- * 后端不存东西, 所以「一条音频」= IndexedDB 里的三条记录及可选字幕原件:
- *
- * * `tracks`  元数据 (标题 / 源语言 / 状态 / 统计), 首页列表读它;
- * * `audio`   原始音视频 Blob, 播放时用 blob URL 喂给 `<audio>` / `<video>`;
- * * `data`    分析后端返回的 track.json, 播放页读它。
- * * `transcripts` 字幕原件, 重新分析时可直接复用。
- *
- * 音频走 blob URL 而不是 HTTP, 所以 seek 天生可用 —— 不再需要服务端的 Range 支持,
- * 也不再需要联网就能重听已经导入过的音频。
+ * IndexedDB 管理曲目、媒体清单、分析结果与字幕原件。媒体优先保存在 OPFS,
+ * 播放时把文件引用交给浏览器, 兼容原有的分块和 Blob 记录。
  */
 
-import { del, get, getMany, values, wipeTrack, wipeTrackAll, writeBatch, updateRecord } from './store.js';
+import { deleteRecords, get, getMany, isDegraded, replaceTrackFiles, values, wipeTrack, wipeTrackAll,
+  writeBatch, updateRecord } from './store.js';
+import { discardLibraryFile, MEDIA_CHUNK, readLibraryFile, writeLibraryFile } from './media-file.js';
 import { dropTrackCfg } from './trackcfg.js';
 import { randomId } from './util.js';
 import { isMediaFile } from './media.js';
@@ -39,23 +34,70 @@ export async function listTracks() {
 
 export const getTrack = (id) => get('tracks', id, { strict: true });
 export const trackData = (id) => get('data', id, { strict: true });
-export async function audioBlob(id) {
-  const audio = await get('audio', id, { strict: true });
-  if (!audio || audio.storage !== 'chunks-v1') return audio;
-  const parts = [];
-  // One transaction per bounded batch, instead of one round trip per MiB.
+
+async function* readChunks(audio, signal) {
+  const incomplete = () => new Error('音频数据不完整，请重新导入');
+  if (!Number.isSafeInteger(audio.count) || audio.count < 1 || !audio.prefix) throw incomplete();
+  let total = 0;
   for (let i = 0; i < audio.count; i += 8) {
+    signal?.throwIfAborted();
     const keys = Array.from({ length: Math.min(8, audio.count - i) }, (_, n) => `${audio.prefix}|${i + n}`);
-    // A failed read must surface as such, not as missing chunks ("re-import").
     const batch = await getMany('audioChunks', keys, new Map(), { strict: true });
     for (const key of keys) {
+      signal?.throwIfAborted();
       const bytes = batch.get(key);
-      if (!(bytes instanceof ArrayBuffer)) throw new Error('音频数据不完整，请重新导入');
-      parts.push(new Blob([bytes]));
+      if (!(bytes instanceof ArrayBuffer) || !bytes.byteLength) throw incomplete();
+      total += bytes.byteLength;
+      yield bytes;
     }
   }
+  if (audio.size != null && total !== audio.size) throw incomplete();
+}
+
+async function migrateChunks(id, audio, signal, onMigration) {
+  if (isDegraded() || !audio.size || !globalThis.navigator?.storage?.getDirectory) return null;
+  const name = (await getTrack(id))?.audio?.name;
+  const staged = await writeLibraryFile({ ...audio, name }, readChunks(audio, signal),
+    (written) => onMigration?.(Math.floor(written / audio.size * 100)));
+  if (!staged) return null;
+  let published = false;
+  try {
+    signal?.throwIfAborted();
+    const result = await replaceTrackFiles(id, { audio: staged.manifest, migrateFrom: audio });
+    published = result.changed;
+    if (!published) throw new Error('媒体已变更');
+    return staged.file;
+  } finally {
+    if (!published) await discardLibraryFile(staged.manifest);
+  }
+}
+
+/** The first open of a legacy track copies it once, with at most one batch in JS memory. */
+export async function audioBlob(id, { signal, onMigration } = {}) {
+  const audio = await get('audio', id, { strict: true });
+  signal?.throwIfAborted();
+  if (audio?.storage === 'opfs-v1') return readLibraryFile(audio);
+  if (audio?.storage !== 'chunks-v1') return audio;
+  try {
+    const file = await migrateChunks(id, audio, signal, onMigration);
+    if (file) return file;
+  } catch (error) {
+    signal?.throwIfAborted();
+    // Another tab may have retired these chunks while we were copying a batch.
+    const latest = await get('audio', id, { strict: true });
+    if (latest?.storage !== 'chunks-v1' || latest.prefix !== audio.prefix) return audioBlob(id, { signal, onMigration });
+    // A second copy needs spare quota. Never silently rebuild a large file in RAM on failure.
+    if (error.name !== 'QuotaExceededError') throw error;
+    if (audio.size > 64 * 1024 * 1024) {
+      throw new Error('本地空间不足，原媒体已保留。请腾出至少一份媒体文件的空间再重试');
+    }
+  }
+  // Compatibility path for older browsers, insecure origins and manifests without a size.
+  const parts = [];
+  for await (const bytes of readChunks(audio, signal)) parts.push(new Blob([bytes]));
   return new Blob(parts, { type: audio.type });
 }
+
 export async function transcriptBlob(id) {
   const saved = await get('transcripts', id, { strict: true });
   return saved instanceof ArrayBuffer ? new Blob([saved]) : saved;
@@ -125,7 +167,46 @@ export async function saveAnalysis(id, track, { transcriptName = '', transcriptF
   return next;
 }
 
-/** Shared chunked import. Workbench callers require persistent storage; ordinary imports also allow a memory-only session. */
+async function* fileChunks(file) {
+  for (let p = 0; p < file.size; p += MEDIA_CHUNK) {
+    yield await file.slice(p, p + MEDIA_CHUNK).arrayBuffer();
+  }
+}
+
+async function discardStaged(audio) {
+  if (audio?.storage === 'chunks-v1' && audio.count) {
+    const keys = Array.from({ length: audio.count }, (_, i) => `${audio.prefix}|${i}`);
+    await deleteRecords({ audioChunks: keys }).catch(() => {});
+  } else await discardLibraryFile(audio);
+}
+
+/** Called after a strict track read, so the initial IDB availability check has completed. */
+async function stageMedia(id, file, persistent, onStage) {
+  if (isDegraded()) {
+    if (persistent) throw new Error('本地存储不可用，无法导入数据。请使用普通浏览模式');
+    // Retain a Blob reference for this session only. Never strand OPFS files without an index.
+    return file;
+  }
+  const progress = (bytes) => onStage?.(`正在保存聆听音频… ${Math.round(bytes / file.size * 100)}%`);
+  const staged = await writeLibraryFile(file, fileChunks(file), progress);
+  if (staged) return staged.manifest;
+  // Safari can stall preparing compound Blobs for IDB. Keep the existing ArrayBuffer format.
+  const manifest = { storage: 'chunks-v1', prefix: `${id}|${randomId()}`, count: 0, type: file.type, size: file.size };
+  try {
+    for await (const bytes of fileChunks(file)) {
+      const key = `${manifest.prefix}|${manifest.count}`;
+      await writeBatch({ audioChunks: [{ key, value: bytes, track: id }] }, { persistent: true, addOnly: true });
+      manifest.count++;
+      progress(Math.min(manifest.count * MEDIA_CHUNK, file.size));
+    }
+    return manifest;
+  } catch (error) {
+    await discardStaged(manifest);
+    throw error;
+  }
+}
+
+/** Workbench callers require persistent storage; ordinary imports also allow a memory-only session. */
 export async function createPreparedTrack(file, transcript, { title = '', lang = 'ja', duration = 0, onStage, persistent = true } = {}) {
   if (!(file instanceof Blob) || !file.size || !file.name) throw new Error('缺少聆听音频');
   if (transcript && (!(transcript instanceof Blob) || !transcript.size || !SUB_RE.test(transcript.name))) {
@@ -137,26 +218,15 @@ export async function createPreparedTrack(file, transcript, { title = '', lang =
     audio: { name: file.name, size: file.size, type: file.type },
     transcript: transcript ? { name: transcript.name, at: now(), missing: false } : null,
     createdAt: now(), updatedAt: now() };
-  // Safari can stall preparing a compound Blob for IDB. Store small ArrayBuffers,
-  // then atomically publish the manifest + track only after every chunk commits.
-  const prefix = `${id}|${randomId()}`, chunkSize = 1024 * 1024;
-  const keys = [];
+  const manifest = await stageMedia(id, file, persistent, onStage);
   try {
-    for (let p = 0, i = 0; p < file.size; p += chunkSize, i++) {
-      const bytes = await file.slice(p, p + chunkSize).arrayBuffer(), key = `${prefix}|${i}`;
-      keys.push(key);
-      await writeBatch({ audioChunks: [{ key, value: bytes, track: id }] },
-        { persistent, addOnly: true, timeoutMs: 15000 });
-      onStage?.(`正在保存聆听音频… ${Math.round(Math.min(p + chunkSize, file.size) / file.size * 100)}%`);
-    }
-    const manifest = { storage: 'chunks-v1', prefix, count: keys.length, type: file.type, size: file.size };
     const batches = { tracks: [{ key: id, value: record, track: id }], audio: [{ key: id, value: manifest, track: id }] };
     if (transcript) batches.transcripts = [{ key: id, value: transcript, track: id }];
-    await writeBatch(batches, { addOnly: true, persistent, timeoutMs: 15000 });
+    await writeBatch(batches, { addOnly: true, persistent });
     return record;
-  } catch (err) {
-    for (const key of keys) await del('audioChunks', key);
-    throw err;
+  } catch (error) {
+    await discardStaged(manifest);
+    throw error;
   }
 }
 
@@ -198,47 +268,24 @@ export function matchFiles(records, files) {
 export async function attachFiles(id, files) {
   const record = await getTrack(id);
   if (!record) throw new Error('媒体不存在，请重新选择');
-  const next = { ...record, updatedAt: now() };
-  const batches = {};
-  const staged = [];
-  const previousAudio = files.audio ? await get('audio', id) : null;
+  const fields = { updatedAt: now() };
+  for (const kind of ['audio', 'transcript']) {
+    const file = files[kind];
+    if (!file) continue;
+    if (!(file instanceof Blob) || !file.name || !file.size) throw new Error('请选择非空文件');
+    if (kind === 'transcript' && !SUB_RE.test(file.name)) throw new Error('请选择 JSON、SRT 或 VTT 字幕');
+    if (kind === 'audio' && !isMediaFile(file)) throw new Error('请选择音频或视频文件');
+    fields[kind] = { name: file.name, size: file.size, type: file.type, missing: false };
+  }
+  if (files.transcript?.size > 64 * 1024 * 1024) throw new Error('字幕文件不能超过 64 MiB');
+  const transcript = await files.transcript?.arrayBuffer();
+  const audio = files.audio ? await stageMedia(id, files.audio, true) : null;
   try {
-    for (const kind of ['audio', 'transcript']) {
-      const file = files[kind];
-      if (!file) continue;
-      if (!(file instanceof Blob) || !file.name || !file.size) throw new Error('请选择非空文件');
-      if (kind === 'transcript' && !SUB_RE.test(file.name)) throw new Error('请选择 JSON、SRT 或 VTT 字幕');
-      if (kind === 'audio' && !isMediaFile(file)) {
-        throw new Error('请选择音频或视频文件');
-      }
-      next[kind] = { name: file.name, size: file.size, type: file.type, missing: false };
-      if (kind === 'audio') {
-        // Reuse the existing chunk manifest: WebKit can stall while preparing file-provider Blobs.
-        const prefix = `${id}|${randomId()}`, chunkSize = 1024 * 1024;
-        for (let p = 0, i = 0; p < file.size; p += chunkSize, i++) {
-          const key = `${prefix}|${i}`, bytes = await file.slice(p, p + chunkSize).arrayBuffer();
-          staged.push(key);
-          await writeBatch({ audioChunks: [{ key, value: bytes, track: id }] },
-            { persistent: true, addOnly: true, timeoutMs: 15000 });
-        }
-        batches.audio = [{ key: id, track: id, value: {
-          storage: 'chunks-v1', prefix, count: staged.length, type: file.type, size: file.size,
-        } }];
-      } else {
-        if (file.size > 64 * 1024 * 1024) throw new Error('字幕文件不能超过 64 MiB');
-        batches.transcripts = [{ key: id, value: await file.arrayBuffer(), track: id }];
-      }
-    }
-    batches.tracks = [{ key: id, value: next, track: id }];
-    await writeBatch(batches, { persistent: true, timeoutMs: 15000 });
+    return (await replaceTrackFiles(id, { fields, audio, transcript })).record;
   } catch (error) {
-    for (const key of staged) await del('audioChunks', key);
+    await discardStaged(audio);
     throw error;
   }
-  if (previousAudio?.storage === 'chunks-v1') {
-    for (let i = 0; i < previousAudio.count; i++) await del('audioChunks', `${previousAudio.prefix}|${i}`);
-  }
-  return next;
 }
 
 /** 前端读到 `<audio>` 元数据后补一次真实时长 (字幕给的只是最后一句的结束时间). */

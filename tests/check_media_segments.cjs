@@ -80,9 +80,11 @@ const { chromium } = require(process.argv[2] || 'playwright');
         if (this.name === 'audioChunks' && ++calls === 2) throw new DOMException('test quota', 'QuotaExceededError');
         return add.apply(this, args);
       };
+      // Force the IndexedDB fallback for the chunk-write fault injection.
+      Object.defineProperty(navigator.storage, 'getDirectory', { configurable: true, value: undefined });
       try { await lib.createPreparedTrack(new File([new Uint8Array(3 * 1024 * 1024)], 'fail.wav'), null); }
       catch { failed = true; }
-      finally { IDBObjectStore.prototype.add = add; }
+      finally { IDBObjectStore.prototype.add = add; delete navigator.storage.getDirectory; }
       const chunksAfter = (await store.stats()).audioChunks;
       // Abort a new conversion after the first window and verify temporary files are removed.
       const root = await navigator.storage.getDirectory();

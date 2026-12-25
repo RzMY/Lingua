@@ -83,7 +83,13 @@ export function openFavoriteDetail(f, { onSave = () => {} } = {}) {
   const choices = new Map();
   const preferences = readTrackCfg(f.track, f.lang).pronunciation;
   const session = createPronunciation({ track: sourceTrack, word: { text: f.text }, audioRange,
-    getAudioBlob: () => blob, onState: ({ state, source, message }) => {
+    getAudioBlob: (signal) => blob || audioBlob(f.track, { signal }).then((file) => {
+      signal.throwIfAborted();
+      if (!file?.size) throw new Error('原文音频不可用，请补充源媒体文件');
+      // A second tap can play synchronously on platforms requiring a fresh user gesture.
+      blob = file;
+      return file;
+    }), onState: ({ state, source, message }) => {
       for (const [key, control] of choices) {
         control.setAttribute('aria-pressed', String(source === key && ['playing', 'loading'].includes(state)));
         control.setAttribute('aria-busy', String(source === key && state === 'loading'));
@@ -182,13 +188,9 @@ export function openFavoriteDetail(f, { onSave = () => {} } = {}) {
       if (!record || record.audio?.missing) audioMessage = '原文音频不可用，请补充源媒体文件';
       else if (!range) audioMessage = '原文已变化，暂时无法定位音频片段';
       else {
-        const loaded = await audioBlob(f.track);
-        if (closed) return;
-        if (loaded instanceof Blob && loaded.size) {
-          blob = loaded; Object.assign(audioRange, range); audioMessage = '';
-          const audio = choices.get('audio'); audio.disabled = false;
-          audio.setAttribute('aria-label', f.kind === 'word' && !wordRange ? '原句音频' : '原文音频');
-        } else audioMessage = '原文音频不可用，请补充源媒体文件';
+        Object.assign(audioRange, range); audioMessage = '';
+        const audio = choices.get('audio'); audio.disabled = false;
+        audio.setAttribute('aria-label', f.kind === 'word' && !wordRange ? '原句音频' : '原文音频');
       }
     } catch (error) {
       if (closed) return;

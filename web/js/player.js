@@ -118,7 +118,7 @@ export function setupPlayer(ctx) {
     else engine.kick();
   });
   audio.addEventListener('error', () => {
-    if (!audio.src) return;                 // 还没挂上音频, 不是错误
+    if (!audio.src && !audio.nativeAudio) return;
     toast(errorMessage(audio.error, '媒体加载失败，请检查文件格式或重新导入'));
   });
 
@@ -134,6 +134,8 @@ export function setupPlayer(ctx) {
   return {
     toggle,
     overlays,
+    // load() on a detached element emits timeupdate at zero. Ignore it until the clock is restored.
+    suspendProgress(on) { progress?.begin(on ? '' : currentId); },
     /**
      * 换到某条音频: 记住它的库 id 以便落库, 并按存档的位置续播.
      * @param {object} t `{id, title, position}` —— position 是上次停下的秒数

@@ -7,8 +7,8 @@ const SOFT_DRIFT = 0.08;
 const HARD_DRIFT = 1;
 
 export class NativeVideo extends NativeAudio {
-  constructor(bridge, video) {
-    super(bridge);
+  constructor(bridge, video, reloadSource) {
+    super(bridge, reloadSource);
     this.video = video; this._url = ''; this._volume = 1; this._muted = false;
     this._visualPlaying = false; this._visualRequest = null; this._visualSeek = null;
     this._visualRate = 1; this._needsAlign = true; this._settleUntil = 0;
@@ -142,7 +142,8 @@ export class NativeVideo extends NativeAudio {
     try {
       // Keep the original video for WebKit. AVPlayer only needs the lossless
       // audio track, so video bytes never cross the base64 plugin bridge.
-      const { file } = await extractMp4Audio(new File([blob], record.audio?.name || 'video.mp4', { type: blob.type }), { signal });
+      const input = blob instanceof File ? blob : new File([blob], record.audio?.name || 'video.mp4', { type: blob.type });
+      const { file } = await extractMp4Audio(input, { signal });
       if (file.size < blob.size) return { blob: file, extension: 'm4a' };
     } catch (error) {
       if (signal.aborted) throw error;

@@ -2,7 +2,7 @@
  * IndexedDB —— 前端是唯一的数据持有者.
  *
  * 前后端分离后, 后端不存任何东西, 所以这里既要放**大模型缓存** (译文 / 单词卡片 /
- * 讲解对话), 也要放**音频库本体** (音频 Blob / 分析结果 / 曲目元数据)。两类分开:
+ * 讲解对话), 也要放**媒体库** (本地文件清单或分块 / 分析结果 / 曲目元数据)。两类分开:
  *
  * * `CACHE_STORES` —— 可以随时清掉, 清了只是重新烧 token;
  * * `LIB_STORES`   —— 用户的资产, 只有显式删除音频时才动。
@@ -11,14 +11,15 @@
  * 缓存键一律以 `trackId|` 开头, 值里带 `track` 字段做索引, 删一条音频能把它的东西
  * 整片清掉, 不会误伤别的音频。
  *
- * IndexedDB 不可用 (隐私模式 / file:// 打开) 时退化成内存 Map: 功能不缺, 但刷新
- * 就丢 —— 包括音频, 所以首页会明确提示。
+ * IndexedDB 不可用时退化成内存 Map, 只允许临时导入小文件, 首页提示刷新后数据会丢失。
  *
  * 所有事务都经 `transact` 登记。页面进入往返缓存 (bfcache) 时, WebKit 不会中止该文档
  * 里没结束的事务: success 事件停在冻结的任务队列里, 事务不提交也不释放锁, 同源其他
  * 页面的读写只能一直排队。所以 `pagehide(persisted)` 时中止进行中的事务并暂停新事务,
  * `pageshow` 后整体重跑; 事务长时间没有任何进展就中止并报错, 不让读写无限挂起。
  */
+
+import { discardLibraryFile } from './media-file.js';
 
 const DB_NAME = 'linguatrack';
 const DB_VER = 6;
@@ -434,12 +435,52 @@ export async function writeBatch(batches, { addOnly = false, persistent = false,
     const bag = new Map(mem.get(name));
     for (const row of batches[name]) {
       if (addOnly && bag.has(row.key)) throw new Error('数据已存在，请重新导入');
+      if (name === 'audio' && row.value instanceof Blob) {
+        let bytes = row.value.size;
+        for (const [key, media] of bag) if (key !== row.key) bytes += media?.size || 0;
+        if (bytes > 64 * 1024 * 1024) throw new Error('本地存储不可用，临时媒体合计不能超过 64 MiB。请使用普通浏览模式');
+      }
       bag.set(row.key, structuredClone(row.value));
     }
     next.set(name, bag);
   }
   if (beforeCommit) beforeCommit();
   for (const [name, bag] of next) mem.set(name, bag);
+}
+
+/** Publish already-staged media. Repair merges into the latest track. Migration only swaps
+ * the exact manifest it copied. Both retire the old chunks in the same transaction.
+ */
+export async function replaceTrackFiles(id, { fields, audio, transcript, migrateFrom }) {
+  const names = [];
+  if (fields) names.push('tracks');
+  if (audio) names.push('audio', 'audioChunks');
+  if (transcript) names.push('transcripts');
+  const result = await transact(names, 'readwrite', (t, ctx) => {
+    let record, previous, changed = false;
+    const putFile = (name, v) => ctx.request(t.objectStore(name).put({ v, track: id, at: Date.now() }, id));
+    if (fields) ctx.request(t.objectStore('tracks').get(id), (row) => {
+      if (!row) throw new Error('媒体不存在，请重新选择');
+      record = { ...row.v, ...fields };
+      putFile('tracks', record);
+    });
+    if (transcript) putFile('transcripts', transcript);
+    if (audio) ctx.request(t.objectStore('audio').get(id), (row) => {
+      const old = row?.v;
+      if (migrateFrom && (old?.storage !== 'chunks-v1' || old.prefix !== migrateFrom.prefix)) return;
+      previous = old;
+      putFile('audio', audio);
+      changed = true;
+      if (old?.storage === 'chunks-v1') {
+        const chunks = t.objectStore('audioChunks');
+        for (let i = 0; i < old.count; i++) ctx.request(chunks.delete(`${old.prefix}|${i}`));
+      }
+    });
+    return () => ({ record, previous, changed });
+  }, { fallback: WRITE_FAIL });
+  if (result === MEMORY) throw new Error('本地存储不可用，无法导入数据。请使用普通浏览模式');
+  await discardLibraryFile(result.previous);
+  return result;
 }
 
 /** Read and change an existing record in ONE transaction; change must be synchronous.
@@ -498,7 +539,7 @@ async function removeTrackData(track, stores) {
   // One transaction avoids a partially deleted library and waits for durable completion.
   // Older stores can lack the track index or contain rows without its indexed field.
   const out = await transact(stores, 'readwrite', (t, ctx) => {
-    let count = 0;
+    let count = 0, media;
     for (const store of stores) {
       const os = t.objectStore(store);
       const deleted = new Set();
@@ -506,7 +547,9 @@ async function removeTrackData(track, stores) {
         if (deleted.has(key)) return;
         deleted.add(key); os.delete(key); count++;
       };
-      // Key-only reads avoid materializing large media Blobs just to delete them.
+      // Capture the actual file being removed, serialized with repairs and migrations.
+      // Reading a legacy Blob reference does not read its bytes. Never fetch audioChunks.
+      if (store === 'audio') ctx.request(os.get(track), (row) => { media = row?.v; });
       ctx.request(os.getKey(track), (key) => { if (key !== undefined) remove(key); });
       const cursors = [os.openKeyCursor(IDBKeyRange.bound(track + '|', track + '|\uffff'))];
       if (os.indexNames.contains('track')) cursors.push(os.index('track').openKeyCursor(IDBKeyRange.only(track)));
@@ -517,9 +560,12 @@ async function removeTrackData(track, stores) {
         });
       }
     }
-    return () => count;
+    return () => ({ count, media });
   }, { fallback: '删除未完成，请重试' });
-  if (out !== MEMORY) return out;
+  if (out !== MEMORY) {
+    await discardLibraryFile(out.media);
+    return out.count;
+  }
   let count = 0;
   for (const store of stores) {
     const bag = mem.get(store);

@@ -141,6 +141,18 @@ test('57 MiB WAV converts through bounded windows without reading the full sourc
   await out.release();
 });
 
+test('whole-stream workbench fallback rejects large input or predicted PCM before full reads', async (t) => {
+  const old = globalThis.OfflineAudioContext;
+  t.after(() => { if (old) globalThis.OfflineAudioContext = old; else delete globalThis.OfflineAudioContext; });
+  globalThis.OfflineAudioContext = class { constructor() { assert.fail('decoder must not start'); } };
+  const block = new Blob([new Uint8Array(1024 * 1024)]);
+  const large = new File(Array(33).fill(block), 'large.mp3');
+  const long = new File(['test'], 'hour.mp3');
+  for (const file of [large, long]) t.mock.method(file, 'arrayBuffer', () => assert.fail('no whole file read'));
+  await assert.rejects(extractMedia(large), /整段解码/);
+  await assert.rejects(convertMedia({ file: long, duration: 3600, channels: 2 }), /整段解码/);
+});
+
 test('cancel during full-stream compatibility decode discards its result', async (t) => {
   const controller = new AbortController();
   const file = new File([encodeWav([new Float32Array(4800)], 48000)], 'lesson.lossless.wav');

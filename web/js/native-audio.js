@@ -10,14 +10,14 @@ const base64 = (blob) => new Promise((resolve, reject) => {
 });
 
 export class NativeAudio extends EventTarget {
-  constructor(bridge) {
+  constructor(bridge, reloadSource) {
     super();
     this.bridge = bridge; this.nativeAudio = true;
     this.src = ''; this.readyState = 0; this.duration = NaN; this.error = null;
     this.paused = true; this.ended = false; this.seeking = false;
     this._position = 0; this._rate = 1; this._waiting = false; this._anchor = performance.now();
     this._revision = 0; this._serial = 0; this._generation = 0; this._queue = Promise.resolve();
-    this._blob = null; this._record = null; this._detached = false; this._loop = { start: null, end: null, all: false };
+    this._blob = null; this._record = null; this._detached = null; this._loop = { start: null, end: null, all: false };
     this._sourceAbort = null;
     this._appActive = true;
     window.addEventListener('native-app-state', ({ detail }) => {
@@ -25,16 +25,35 @@ export class NativeAudio extends EventTarget {
     });
     window.addEventListener('native-audio-state', ({ detail }) => this._accept(detail));
     document.addEventListener('visibilitychange', () => this._visibilityChanged());
-    window.addEventListener('pagehide', () => { this._detached = true; void this.release(); });
+    window.addEventListener('pagehide', (event) => {
+      // Library-backed sessions can reopen the file instead of pinning it across history entries.
+      if (this._blob && event.persisted !== false) {
+        this._detached = { record: this._record, blob: reloadSource ? null : this._blob,
+          position: this.currentTime, rate: this._rate, loop: this._loop };
+      }
+      void this.release();
+    });
     window.addEventListener('pageshow', () => {
-      if (!this._detached || !this._blob) return;
-      this._detached = false;
-      const position = this._position, rate = this._rate, loop = this._loop;
-      void this.attach(this._blob, this._record).then(() => {
-        this.playbackRate = rate; this.currentTime = position; this.setLoop(loop);
-      }).catch((error) => this._fail(error));
+      if (this._detached) void this._restore(reloadSource);
     });
   }
+  async _restore(reloadSource) {
+    const saved = this._detached;
+    let generation = this._generation;
+    try {
+      const blob = saved.blob || await reloadSource(saved.record);
+      if (generation !== this._generation) return;
+      if (!blob) throw new Error('原媒体文件已移除，请重新选择');
+      const loading = this.attach(blob, saved.record);
+      generation = this._generation;
+      await loading;
+      if (generation !== this._generation) return;
+      this.playbackRate = saved.rate; this.currentTime = saved.position; this.setLoop(saved.loop);
+    } catch (error) {
+      if (generation === this._generation) this._fail(error);
+    }
+  }
+  get sourceBlob() { return this._blob; }
   get nativeSession() { return this.src; }
   _visibilityChanged() { if (!document.hidden && this._appActive) void this.refresh(); }
   get currentTime() {
@@ -92,6 +111,7 @@ export class NativeAudio extends EventTarget {
   }
   async attach(blob, record = {}) {
     const generation = ++this._generation;
+    this._detached = null;
     this._sourceAbort?.abort();
     const controller = this._sourceAbort = new AbortController();
     const old = this.src; this.src = ''; this.readyState = 0;
@@ -124,7 +144,7 @@ export class NativeAudio extends EventTarget {
       this._accept(state); this._emit('loadedmetadata'); this._emit('canplay');
     } catch (error) {
       await this.bridge.release({ session }).catch(() => {});
-      if (generation === this._generation) { this.src = ''; this.readyState = 0; this.error = error; }
+      if (generation === this._generation) { this.src = ''; this.readyState = 0; this.error = error; this._blob = null; }
       throw error;
     }
   }
@@ -157,6 +177,7 @@ export class NativeAudio extends EventTarget {
   }
   async release() {
     this._position = this.currentTime; ++this._generation;
+    this._blob = null; this._record = null;
     this._sourceAbort?.abort(); this._sourceAbort = null;
     const session = this.src; this.src = ''; this.readyState = 0; this.paused = true;
     if (session) await this.bridge.release({ session }).catch(() => {});

@@ -125,6 +125,8 @@ const base = process.argv[3] || 'http://127.0.0.1:5187';
       const playbackUrl = page.url();
       await page.locator('#btnBack').click();
       await page.waitForFunction(() => !LT.engine.suspended && !document.getElementById('viewport').hidden);
+      // Subtitle management opened from display settings returns to that sheet.
+      await page.locator('.sheet.is-open .sheet-head [aria-label="关闭"]').click();
       assert.equal(page.url(), playbackUrl);
       assert.equal(await page.evaluate(() => LT.engine.audio.currentTime), 40);
       await page.evaluate(() => LT.engine.seek(4));
@@ -172,13 +174,14 @@ const base = process.argv[3] || 'http://127.0.0.1:5187';
         finally { IDBObjectStore.prototype.delete = original; }
         const retained = !!await get('tracks', 'old');
         await removeTrack('old');
-        return { rejected, retained, checks: await Promise.all(STORES.map(async (s) => [
-          await get(s, s === 'tracks' || s === 'audio' ? 'old' : 'old|part') === undefined,
-          (await get(s, 'other')).data === 'keep',
-        ])) };
+        return { rejected, retained, checks: await Promise.all(STORES.map(async (s) => {
+          const mine = await get(s, s === 'tracks' || s === 'audio' ? 'old' : 'old|part');
+          const independent = ['favorites', 'voicePacks', 'voicePackMeta'].includes(s);
+          return [independent ? mine?.data === 'mine' : mine === undefined, (await get(s, 'other')).data === 'keep'];
+        })) };
       });
       assert.equal(result.rejected, true); assert.equal(result.retained, true);
-      assert.ok(result.checks.every(([removed, kept]) => removed && kept));
+      assert.ok(result.checks.every(([expected, kept]) => expected && kept));
       console.log(`PASS ${type.name()}: backup repair, menu layout, pin state, deletion and legacy transaction rollback`);
     } finally { await browser.close(); }
   }

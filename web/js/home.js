@@ -5,8 +5,7 @@
  * 播放页是另一个文档 (`player.html?track=<id>`), 这样阅读器那套 rAF 循环、虚拟列表、
  * 字体探针都不用为首页付代价。
  *
- * 「导入」是纯本地动作: 音频 Blob 直接写进 IndexedDB, 不上传任何服务器, 所以没有上传
- * 进度这回事。字幕留到播放页再选 —— 那一步才会用上分析后端。
+ * 「导入」将媒体保存在浏览器本地。字幕留到播放页再选, 那一步才会用上分析后端。
  *
  * 设置页把「每种语言的默认开关」收进**一个**「语言设置」入口, 里面按后端报上来的语言
  * 清单逐个列; 语言是后端加的, 这里不写死。
@@ -265,7 +264,7 @@ function render() {
   //  必须说在最显眼的地方, 不然用户会以为导入的音频丢了。
   if (isDegraded()) {
     entries.push({ key: 'warning', value: '', create: () => el('div', 'warn',
-      '本地存储不可用，刷新页面后将丢失本次数据。请使用普通浏览模式。') });
+      '本地存储不可用，临时媒体合计不能超过 64 MiB，刷新页面后将丢失本次数据。请使用普通浏览模式。') });
   }
   pending.forEach((u, i) => entries.push({ key: 'pending:' + i, value: u, create: () => pendingCardOf(u) }));
 
@@ -339,7 +338,7 @@ function importSheet(files) {
   openSheet('导入音频或视频', body);
 }
 
-/** 顺序写库: 一个大文件写 IndexedDB 也要点时间, 串行能让列表状态好读. */
+/** 顺序写库, 同时只处理一个大文件。 */
 async function runImport(files, lang) {
   for (const file of files) {
     const u = { name: file.name, size: file.size || 0, err: '' };

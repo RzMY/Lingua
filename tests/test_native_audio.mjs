@@ -26,7 +26,7 @@ test('Android app lifecycle pauses only video frames and refreshes native time o
   assert.equal(h.audio.paused, false);
 });
 
-function harness(t, overrides = {}, { video: withVideo = false } = {}) {
+function harness(t, overrides = {}, { video: withVideo = false, reloadSource } = {}) {
   const dom = new JSDOM('<html><body></body></html>', { url: 'https://localhost/player.html', runScripts: 'outside-only', pretendToBeVisual: true });
   const w = dom.window, calls = [], chunks = [];
   w.Blob.prototype.arrayBuffer = function () {
@@ -81,7 +81,7 @@ function harness(t, overrides = {}, { video: withVideo = false } = {}) {
   let blobID = 0;
   w.URL.createObjectURL = () => 'blob:video-' + ++blobID;
   w.URL.revokeObjectURL = () => {};
-  const audio = withVideo ? new w.NativeAudioTest.NativeVideo(bridge, video) : new w.NativeAudioTest.NativeAudio(bridge);
+  const audio = withVideo ? new w.NativeAudioTest.NativeVideo(bridge, video, reloadSource) : new w.NativeAudioTest.NativeAudio(bridge, reloadSource);
   t.after(async () => { await audio.release(); w.close(); });
   return { w, audio, video, bridge, calls, chunks, seeks,
     frame: (position) => { visualPosition = position; },
@@ -215,6 +215,21 @@ test('paused bfcache restoration preserves position, rate and loop without resum
   while (!h.audio.readyState) await flush(); await flush(); await flush();
   assert.equal(h.audio.currentTime, 27); assert.equal(h.audio.playbackRate, 1.5); assert.equal(h.audio.paused, true);
   assert.equal(h.calls.at(-1)[1].action, 'loop'); assert.equal(h.calls.at(-1)[1].start, 20);
+});
+
+test('library-backed native sessions drop their source and reopen only the current file after page restore', async (t) => {
+  const h = harness(t, {}, { video: true, reloadSource: async () => new h.w.Blob(['new']) });
+  await h.attach();
+  h.audio.currentTime = 42; await flush();
+  h.w.dispatchEvent(new h.w.PageTransitionEvent('pagehide', { persisted: true }));
+  assert.equal(h.audio.sourceBlob, null);
+  assert.equal(h.video.hasAttribute('src'), false);
+  h.chunks.length = 0;
+  h.w.dispatchEvent(new h.w.PageTransitionEvent('pageshow', { persisted: true }));
+  for (let n = 0; n < 20 && !h.audio.readyState; n++) await flush();
+  assert.equal(Buffer.concat(h.chunks).toString(), 'new');
+  assert.equal(h.audio.currentTime, 42);
+  assert.equal(h.audio.paused, true);
 });
 
 test('native audio owns lock-screen control registration and supplies its session to native captions', async (t) => {

@@ -116,16 +116,26 @@ const base = process.argv[3] || 'http://127.0.0.1:5173';
       stage = 'details';
       const keepCard = () => page.locator('.fav-card').filter({ has: page.getByRole('button', { name: '查看收藏详情：Keep', exact: true }) });
       assert.equal(await page.locator('.fav-source').count(), 0);
+      await page.evaluate(() => {
+        window.mediaReads = 0;
+        const get = IDBObjectStore.prototype.get;
+        IDBObjectStore.prototype.get = function (...args) {
+          if (this.name === 'audio' || this.name === 'audioChunks') window.mediaReads++;
+          return get.apply(this, args);
+        };
+      });
       await keepCard().locator('.fav-context').click();
       await page.getByRole('heading', { name: '相关词组与形式', exact: true }).waitFor();
       assert.equal(await page.locator('.fav-detail').getByText('Small steps, every day', { exact: true }).count(), 0);
       assert.match(await page.locator('.fav-forms').innerText(), /keep going/);
       await page.getByRole('button', { name: '标准发音', exact: true }).click();
       assert.deepEqual(await page.evaluate(() => window.favoriteSpeech.texts), ['Keep']);
+      assert.equal(await page.evaluate(() => window.mediaReads), 0, 'details and standard speech do not open the media');
       if (name === 'chromium') {
         await page.waitForFunction(() => ![...document.querySelectorAll('.fav-sounds button')][0].disabled);
         await page.getByRole('button', { name: '原文音频', exact: true }).click();
         await page.waitForFunction(() => { const audio = document.querySelector('body > audio'); return audio && !audio.paused && audio.currentTime >= .96; });
+        assert.ok(await page.evaluate(() => window.mediaReads > 0));
         await page.waitForFunction(() => !document.querySelector('body > audio'));
       }
       await page.screenshot({ path: path.join(shots, `${name}-word-detail.png`) });

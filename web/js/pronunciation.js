@@ -253,7 +253,9 @@ export function createPronunciation({ track, sentence, word, audioRange, getAudi
       // 原生主播放器的 src 是会话标识, 用已载入的 Blob 建立 WebView 可播放的 URL。
       let url = track.audioUrl, ownedURL = '';
       if (getAudioBlob) {
-        const result = getAudioBlob();
+        const controller = new AbortController();
+        cleanup = () => controller.abort();
+        const result = getAudioBlob(controller.signal);
         const blob = result?.then ? await result : result;
         if (!current()) return;
         if (!blob) throw Error('请先补充音频或视频文件');

@@ -5,7 +5,7 @@
  * 工作全部在 engine.js 的那一个 rAF 循环里, 所以本文件没有任何定时器,
  * 也不监听 timeupdate。
  *
- * 数据全部来自浏览器: 音频 Blob、track.json、翻译缓存都在 IndexedDB 里 (library.js),
+ * 媒体、track.json 和翻译缓存来自浏览器本地媒体库 (library.js),
  * 只有「把字幕变成 track.json」这一步会去问分析后端 (`POST /api/analyze`)。所以
  * 除了那一次请求, 整个播放页离线可用。
  *
@@ -86,7 +86,6 @@ let player = null;
 let translator = null, sweepTimer = 0;
 let record = null;                 // 当前音频的库记录 (library.js)
 let objUrl = '';                   // 当前 <audio> 用的 blob URL, 换曲要 revoke
-let pronunciationBlob = null;      // 原生播放同一份 Blob, 保持点词播放处于用户手势内
 let videoReady = false;
 let videoPlayer = null;
 let audioPip = null;
@@ -355,16 +354,18 @@ function showSetup(onBack = null) {
 
 // ---------------------------------------------------------------- 载入曲目
 
-/** 原始音视频 Blob 直接挂到当前媒体元素, 共用字幕时间轴. */
+/** OPFS 文件引用或兼容格式的 Blob 直接挂到当前媒体元素, 共用字幕时间轴. */
 async function attachAudio(id) {
   dom.btnPlay.disabled = true;
-  pronunciationBlob = null;
-  const blob = await audioBlob(id);
+  let previous = -1;
+  const blob = await audioBlob(id, { onMigration: (percent) => {
+    if (percent !== previous) showState(`正在迁移本地媒体… ${percent}%`, '首次打开需要复制旧分块，请保持页面打开');
+    previous = percent;
+  } });
   if (audio.nativeAudio) {
     showState('正在加载…');
     if (blob) {
       await audio.attach(blob, record);
-      pronunciationBlob = blob;
       audio.playbackRate = settings.rate || 1;
       objUrl = audio.src;
     } else {
@@ -374,6 +375,10 @@ async function attachAudio(id) {
     clearState();
     updateFileState(); return;
   }
+  attachWebMedia(blob);
+}
+
+function attachWebMedia(blob) {
   const next = blob ? URL.createObjectURL(blob) : '';
   if (objUrl) URL.revokeObjectURL(objUrl);
   objUrl = next;
@@ -392,6 +397,60 @@ async function attachAudio(id) {
   audio.preservesPitch = true;
   audio.playbackRate = settings.rate || 1;
   updateFileState();
+}
+
+/** Registered after the progress saver so pagehide records the live clock before load() resets it. */
+function bindSourceLifecycle() {
+  if (audio.nativeAudio) {
+    window.addEventListener('pagehide', () => {
+      player.suspendProgress(true);
+      objUrl = '';
+      if (track) track.audioUrl = '';
+      updateFileState();
+    });
+    audio.addEventListener('loadedmetadata', () => {
+      objUrl = audio.src;
+      if (track) track.audioUrl = objUrl;
+      player.suspendProgress(false);
+      updateFileState();
+    });
+    return;
+  }
+  let saved = null, generation = 0;
+  window.addEventListener('pagehide', (event) => {
+    generation++;
+    if (!objUrl) return;
+    if (event.persisted) saved ??= { time: audio.ended ? 0 : audio.currentTime, rate: audio.playbackRate };
+    player.suspendProgress(true);
+    audio.pause();
+    audio.removeAttribute('src');
+    audio.load();
+    URL.revokeObjectURL(objUrl);
+    objUrl = '';
+    if (track) track.audioUrl = '';
+    updateFileState();
+  });
+  window.addEventListener('pageshow', async (event) => {
+    if (!event.persisted || !saved) return;
+    const current = ++generation;
+    try {
+      const file = await audioBlob(record.id);
+      if (current !== generation) return;
+      attachWebMedia(file);
+      if (track) track.audioUrl = objUrl;
+      if (!file) { saved = null; return; }
+      audio.playbackRate = saved.rate;
+      audio.addEventListener('loadedmetadata', () => {
+        if (current !== generation) return;
+        audio.currentTime = saved.time;
+        saved = null;
+        player.suspendProgress(false);
+        engine.kick();
+      }, { once: true });
+    } catch (error) {
+      if (current === generation) toast(errorMessage(error, '恢复媒体失败，请刷新页面重试'));
+    }
+  });
 }
 
 function updateFileState() {
@@ -414,7 +473,10 @@ async function repairFiles() {
         location.reload();
         return;
       }
-      if (!objUrl && !record.audio?.missing) await attachAudio(record.id);
+      if (!objUrl && !record.audio?.missing) {
+        await attachAudio(record.id);
+        player.suspendProgress(false);
+      }
       if (track) track.audioUrl = objUrl;
       updateFileState();
     },
@@ -440,16 +502,17 @@ async function load(id, forceSetup) {
   audio = isVideo ? $('video') : $('audio');
   if (audio === $('audio') && nativeApp()?.audioPlayer) {
     const { NativeAudio } = await import('./native-audio.js');
-    audio = new NativeAudio(nativeApp().audioPlayer);
+    audio = new NativeAudio(nativeApp().audioPlayer, (source) => audioBlob(source.id));
   }
   if (isVideo && nativeApp()?.nativeVideoAudio) {
     const { NativeVideo } = await import('./native-video.js');
-    audio = new NativeVideo(nativeApp().audioPlayer, $('video'));
+    audio = new NativeVideo(nativeApp().audioPlayer, $('video'), (source) => audioBlob(source.id));
   }
   engine.audio = audio;
   audio.addEventListener('play', stopWordPronunciation);
   audio.addEventListener('timeupdate', () => engine.backgroundTick());
   player = setupPlayer({ audio, engine, dom, savePosition: setPosition, stagePosition });
+  bindSourceLifecycle();
   if (isVideo) {
     videoPlayer = setupVideo({ app: dom.app, video: $('video'), media: audio, engine, toggle: () => player.toggle(),
       onLayout: () => relayout(false), overlayOpen: () => sheetOpen() || chatOpen() || isCardOpen(),
@@ -763,7 +826,7 @@ function onReaderClick(e) {
   if (trackCfg.card && w && w.pos !== 'punct' && sentenceAnalyzed(track, track.sentences[i])) {
     player.overlays.open('word');
     openWordCard({ track, i, j, lang: trackCfg.lang,
-      getAudioBlob: pronunciationBlob ? () => pronunciationBlob : undefined,
+      getAudioBlob: audio.sourceBlob ? () => audio.sourceBlob : undefined,
       onClose: () => player.overlays.close('word') });
   }
 }
@@ -1118,9 +1181,6 @@ async function boot() {
   // 本地字体加载完再校一次度量: 字体一换, 所有宽度都要重量.
   if (document.fonts && document.fonts.ready) document.fonts.ready.then(() => relayout(true));
 }
-
-// 当前音源跟随文档生命周期, 供页面从 bfcache 恢复后继续使用。
-// 换曲由 attachAudio 释放旧 URL, 文档销毁时浏览器会自动释放剩余的 URL。
 
 boot().catch((err) => {
   console.error(err);

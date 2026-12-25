@@ -1,6 +1,6 @@
 /** Browser-only media processing. Files and credentials never reach the analysis backend. */
 import { extractMp4Audio } from './mp4-audio.js';
-import { materializeMedia } from './media-file.js';
+import { materializeMedia, mediaWriter } from './media-file.js';
 import { mp3Writer, encodeAsrMp3 } from './asr-mp3.js';
 export const SAMPLE_RATE = 16000;
 
@@ -128,37 +128,73 @@ async function wavInfo(file, signal) {
   throw new Error('WAV 缺少音轨数据');
 }
 
-async function decodeMedia(file, { signal, onStage = () => {}, sampleRate } = {}) {
+// decodeAudioData requires the entire encoded input and produces uncompressed Float32 PCM.
+// These limits apply only to the compatibility decoder, never to playback or segmented conversion.
+const MAX_INPUT = 32 * 1024 * 1024, MAX_PCM = 128 * 1024 * 1024;
+const decodeLimit = () => new Error('此音轨整段解码需要的内存过大，请裁剪后重试，或使用支持分段转换的 MP4/AAC 或 PCM WAV');
+
+async function mediaDuration(file, signal) {
+  if (typeof document === 'undefined') return 0;
+  const media = document.createElement('audio'), url = URL.createObjectURL(file);
+  try {
+    return await new Promise((resolve) => {
+      const finish = () => {
+        clearTimeout(timer);
+        signal?.removeEventListener('abort', finish);
+        resolve(Number.isFinite(media.duration) ? media.duration : 0);
+      };
+      const timer = setTimeout(finish, 5000);
+      signal?.addEventListener('abort', finish, { once: true });
+      media.onloadedmetadata = media.onerror = finish;
+      media.preload = 'metadata'; media.src = url;
+    });
+  } finally {
+    media.onloadedmetadata = media.onerror = null;
+    media.removeAttribute('src'); media.load();
+    URL.revokeObjectURL(url);
+  }
+}
+
+async function decodeMedia(file, { signal, onStage = () => {}, sampleRate, duration, channels } = {}) {
   const Offline = globalThis.OfflineAudioContext || globalThis.webkitOfflineAudioContext;
   if (!Offline) throw new Error('当前浏览器不支持本地音频转换，请使用新版 Chrome、Edge 或 Safari');
   signal?.throwIfAborted();
+  if (file.size > MAX_INPUT) throw decodeLimit();
+  const seconds = duration || await mediaDuration(file, signal);
+  signal?.throwIfAborted();
+  const estimatedBytes = (rate) => seconds * rate * (channels || 2) * 4;
+  if (sampleRate && estimatedBytes(sampleRate) > MAX_PCM) throw decodeLimit();
   onStage('正在读取并解码音轨…');
   const bytes = await file.arrayBuffer();
   signal?.throwIfAborted();
   const rate = sampleRate || sourceSampleRate(bytes);
+  if (estimatedBytes(rate) > MAX_PCM) throw decodeLimit();
   let decoded;
   try { decoded = await new Offline(1, 1, rate).decodeAudioData(bytes); }
   catch { throw new Error('无法解码音轨：浏览器可能不支持该编码。请尝试 MP4（AAC）或 WebM'); }
   signal?.throwIfAborted();
+  if (decoded.length * decoded.numberOfChannels * 4 > MAX_PCM) throw decodeLimit();
   return decoded;
 }
 
-// Encode bounded chunks, yielding for cancellation and allowing temporary arrays to die.
-async function encodeDecoded(decoded, float, signal) {
-  const parts = [], count = decoded.numberOfChannels, chunkFrames = 65536;
-  const size = decoded.length * count * (float ? 4 : 2);
+// Write the header first so the WAV does not accumulate alongside the decoded PCM in memory.
+async function encodeDecoded(decoded, name, signal) {
+  const count = decoded.numberOfChannels, chunkFrames = 65536;
+  const size = decoded.length * count * 4;
   if (!size || size > 0xffffffff - 36) throw new Error('音频为空或超过 WAV 文件大小上限');
-  for (let start = 0; start < decoded.length; start += chunkFrames) {
-    signal?.throwIfAborted();
-    const channels = Array.from({ length: count }, (_, i) => decoded.getChannelData(i)
-      .subarray(start, Math.min(start + chunkFrames, decoded.length)));
-    parts.push(encodeWav(channels, decoded.sampleRate, float).slice(44));
-    await new Promise((resolve) => setTimeout(resolve, 0));
-  }
-  const header = await encodeWav(Array.from({ length: count }, () => new Float32Array(1)), decoded.sampleRate, float).slice(0, 44).arrayBuffer();
+  const header = await encodeWav(Array.from({ length: count }, () => new Float32Array(1)), decoded.sampleRate, true).slice(0, 44).arrayBuffer();
   const view = new DataView(header); view.setUint32(4, 36 + size, true); view.setUint32(40, size, true);
-  signal?.throwIfAborted();
-  return new Blob([header, ...parts], { type: 'audio/wav' });
+  const writer = await mediaWriter(name, 'audio/wav', signal);
+  try {
+    await writer.write(new Blob([header]));
+    for (let start = 0; start < decoded.length; start += chunkFrames) {
+      signal?.throwIfAborted();
+      const channels = Array.from({ length: count }, (_, i) => decoded.getChannelData(i)
+        .subarray(start, Math.min(start + chunkFrames, decoded.length)));
+      await writer.write(encodeWav(channels, decoded.sampleRate, true).slice(44));
+    }
+    return await writer.finish();
+  } catch (error) { await writer.abort(); throw error; }
 }
 
 export async function extractMedia(file, { signal, onStage = () => {} } = {}) {
@@ -178,9 +214,9 @@ export async function extractMedia(file, { signal, onStage = () => {} } = {}) {
   const decoded = await decodeMedia(file, { signal, onStage });
   const sampleRate = decoded.sampleRate;
   onStage('正在提取音频…');
-  const blob = await encodeDecoded(decoded, true, signal);
-  return { file: new File([blob], (file.name.replace(/\.[^.]+$/, '') || 'audio') + '.lossless.wav',
-    { type: 'audio/wav' }), sampleRate, channels: decoded.numberOfChannels, duration: decoded.duration };
+  const name = (file.name.replace(/\.[^.]+$/, '') || 'audio') + '.lossless.wav';
+  return { ...await encodeDecoded(decoded, name, signal), sampleRate, channels: decoded.numberOfChannels,
+    duration: decoded.duration };
 }
 
 export async function convertMedia(input, { signal, onStage = () => {} } = {}) {
@@ -194,15 +230,16 @@ export async function convertMedia(input, { signal, onStage = () => {} } = {}) {
       // a different channel count from stsd. Decode the original listening file
       // as one stream so the browser applies its codec metadata only once.
       onStage('正在转换音轨…');
-      const decoded = await decodeMedia(sourceAudio.file, { signal, sampleRate: SAMPLE_RATE });
+      const decoded = await decodeMedia(sourceAudio.file, { signal, sampleRate: SAMPLE_RATE,
+        duration: err.duration, channels: err.channels });
       return await encodeAsrMp3(decoded, sourceAudio.file.name, { signal, onStage });
     }
   }
   finally { if (!input?.file) await sourceAudio.release?.(); }
 }
 
-function segmentDecodeError(message) {
-  return Object.assign(new Error(message), { code: 'SEGMENT_DECODE' });
+function segmentDecodeError(message, { duration, channels }) {
+  return Object.assign(new Error(message), { code: 'SEGMENT_DECODE', duration, channels });
 }
 
 /** Bounded decode windows for ASR conversion. */
@@ -235,7 +272,8 @@ async function convertAudio(sourceAudio, { signal, onStage }) {
   const plan = await audioDecodePlan(file, { signal, onStage });
   // Other containers still use the browser decoder, directly at the target sample rate.
   if (!plan) {
-    const decoded = await decodeMedia(file, { signal, onStage, sampleRate: SAMPLE_RATE });
+    const decoded = await decodeMedia(file, { signal, onStage, sampleRate: SAMPLE_RATE,
+      duration: sourceAudio.duration, channels: sourceAudio.channels });
     return encodeAsrMp3(decoded, file.name, { signal, onStage });
   }
   const Offline = globalThis.OfflineAudioContext || globalThis.webkitOfflineAudioContext;
@@ -258,10 +296,10 @@ async function convertAudio(sourceAudio, { signal, onStage }) {
         const bytes = await segment.file.arrayBuffer(); signal?.throwIfAborted();
         let decoded;
         try { decoded = await new Offline(count, 1, plan.sampleRate).decodeAudioData(bytes); }
-        catch { throw segmentDecodeError('浏览器无法解码音频片段'); }
+        catch { throw segmentDecodeError('浏览器无法解码音频片段', plan); }
         signal?.throwIfAborted();
         if (decoded.numberOfChannels !== count || decoded.duration < segment.skip + segment.duration - 2 / plan.sampleRate) {
-          throw segmentDecodeError('音频片段解码不完整');
+          throw segmentDecodeError('音频片段解码不完整', plan);
         }
         const ctx = new Offline(count, length, SAMPLE_RATE), source = ctx.createBufferSource();
         source.buffer = decoded; source.channelInterpretation = ctx.destination.channelInterpretation = 'discrete';
