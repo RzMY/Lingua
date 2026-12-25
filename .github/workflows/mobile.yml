@@ -7,9 +7,17 @@ on:
     branches: [main]
     tags: ['v*']
   workflow_dispatch:
+    inputs:
+      sign:
+        description: 'Use configured release signing on a non-publishing branch'
+        type: boolean
+        default: false
 
 permissions:
   contents: read
+
+env:
+  SIGN_RELEASE: ${{ github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v') || inputs.sign) }}
 
 concurrency:
   group: mobile-${{ github.ref }}
@@ -27,11 +35,9 @@ jobs:
           node-version: '22'
           cache: npm
       - run: npm ci
+      # Includes two release builds and the byte-for-byte reproducibility check.
       - run: npm test
       - run: python3 -m unittest discover -s tests -p test_mobile_release.py -v
-      - run: npm run mobile:release
-      - name: Verify reproducible archive and complete frontend
-        run: node --test tests/test_mobile_build.mjs
       - uses: actions/upload-artifact@v4
         with:
           name: mobile-web-update
@@ -61,7 +67,7 @@ jobs:
       - run: npm ci
       - run: npm run mobile:permissions && npm run mobile:build && npx cap sync android
       - name: Configure optional release signing
-        if: github.event_name != 'pull_request'
+        if: env.SIGN_RELEASE == 'true'
         env:
           KEYSTORE: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
         run: |
@@ -72,9 +78,9 @@ jobs:
       - name: Build APKs
         working-directory: android
         env:
-          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
-          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
-          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ env.ANDROID_KEYSTORE_PATH && secrets.ANDROID_KEYSTORE_PASSWORD || '' }}
+          ANDROID_KEY_ALIAS: ${{ env.ANDROID_KEYSTORE_PATH && secrets.ANDROID_KEY_ALIAS || '' }}
+          ANDROID_KEY_PASSWORD: ${{ env.ANDROID_KEYSTORE_PATH && secrets.ANDROID_KEY_PASSWORD || '' }}
         run: bash gradlew assembleDebug assembleRelease testDebugUnitTest
       - name: Enable KVM for development WebView regression
         run: |
@@ -115,13 +121,6 @@ jobs:
     needs: frontend
     runs-on: macos-15
     timeout-minutes: 45
-    env:
-      # Secrets are injected here; step "if" expressions cannot reference them.
-      IOS_CERTIFICATE_BASE64: ${{ secrets.IOS_CERTIFICATE_BASE64 }}
-      IOS_CERTIFICATE_PASSWORD: ${{ secrets.IOS_CERTIFICATE_PASSWORD }}
-      IOS_PROVISION_PROFILE_BASE64: ${{ secrets.IOS_PROVISION_PROFILE_BASE64 }}
-      IOS_TEAM_ID: ${{ secrets.IOS_TEAM_ID }}
-      IOS_EXPORT_METHOD: ${{ vars.IOS_EXPORT_METHOD || 'release-testing' }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -134,8 +133,11 @@ jobs:
         uses: maxim-lobanov/setup-xcode@v1
         with:
           xcode-version: '26.0'
+      - name: Start iOS Simulator
+        timeout-minutes: 3
+        run: python3 mobile/scripts/ios-simulator.py
       - run: npm ci
-      - run: npm run mobile:sync
+      - run: npm run mobile:permissions && npm run mobile:build && npx cap sync ios
       - name: Verify native speech PCM encoding
         # This test uses the production PCM encoder and verifies encoded sample amplitudes.
         run: |
@@ -151,16 +153,26 @@ jobs:
           xcodebuild -project ios/App/App.xcodeproj -scheme App
           -configuration Release -destination 'generic/platform=iOS'
           -derivedDataPath ios/App/build CODE_SIGNING_ALLOWED=NO build
+      - name: Inspect Xcode dependency versions
+        run: find ios/App -name Package.resolved -not -path '*/build/*' -print -exec cat {} \;
+      - name: Wait for iOS Simulator
+        timeout-minutes: 10
+        run: xcrun simctl bootstatus "$SIMULATOR_ID" -b
       - name: Verify cached development entry and recovery in iOS Simulator
         run: |
           set -euo pipefail
-          SIMULATOR_ID="$(python3 -c 'import json, subprocess; devices=json.loads(subprocess.check_output(["xcrun", "simctl", "list", "devices", "available", "-j"]))["devices"]; print(next(d["udid"] for group in devices.values() for d in group if d["name"].startswith("iPhone")))')"
           xcodebuild -project ios/App/App.xcodeproj -scheme DevelopmentViewTests \
             -configuration Debug -destination "platform=iOS Simulator,id=$SIMULATOR_ID" \
             -derivedDataPath ios/App/build-simulator -parallel-testing-enabled NO \
             CODE_SIGNING_ALLOWED=NO test
       - name: Export signed IPA when credentials are configured
-        if: github.event_name != 'pull_request'
+        if: env.SIGN_RELEASE == 'true'
+        env:
+          IOS_CERTIFICATE_BASE64: ${{ secrets.IOS_CERTIFICATE_BASE64 }}
+          IOS_CERTIFICATE_PASSWORD: ${{ secrets.IOS_CERTIFICATE_PASSWORD }}
+          IOS_PROVISION_PROFILE_BASE64: ${{ secrets.IOS_PROVISION_PROFILE_BASE64 }}
+          IOS_TEAM_ID: ${{ secrets.IOS_TEAM_ID }}
+          IOS_EXPORT_METHOD: ${{ vars.IOS_EXPORT_METHOD || 'release-testing' }}
         run: |
           if [ -z "$IOS_CERTIFICATE_BASE64" ] || [ -z "$IOS_PROVISION_PROFILE_BASE64" ] || [ -z "$IOS_TEAM_ID" ]; then
             echo "No complete Apple signing secrets; keeping the unsigned IPA."

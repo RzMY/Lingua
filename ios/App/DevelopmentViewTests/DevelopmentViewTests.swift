@@ -14,17 +14,27 @@ final class DevelopmentViewTests: XCTestCase {
         let base = URL(string: ".", relativeTo: target)!.absoluteURL
         let files = [
             "index.html": DevelopmentCache.Entry(data: Data("""
-                <!doctype html><html><head><script src="js/ready.js"></script></head>
+                <!doctype html><html><head><script defer src="js/ready.js"></script></head>
                 <body>Cached home<a href="player.html?track=123">Play</a></body></html>
                 """.utf8), mime: "text/html"),
             "player.html": DevelopmentCache.Entry(data: Data("""
-                <!doctype html><html><head><script src="js/ready.js"></script></head>
+                <!doctype html><html><head><script defer src="js/ready.js"></script></head>
                 <body>Cached player</body></html>
                 """.utf8), mime: "text/html"),
             "js/ready.js": DevelopmentCache.Entry(data: Data("""
-                window.snapshotReady = true;
-                window.snapshotLoads = Number(localStorage.getItem('snapshotLoads') || 0) + 1;
-                localStorage.setItem('snapshotLoads', String(window.snapshotLoads));
+                try {
+                  if (location.pathname.endsWith('/index.html') && !document.querySelector('a')) {
+                    throw new Error('Missing player link');
+                  }
+                  window.snapshotLoads = Number(localStorage.getItem('snapshotLoads') || 0) + 1;
+                  localStorage.setItem('snapshotLoads', String(window.snapshotLoads));
+                  if (localStorage.getItem('snapshotLoads') !== String(window.snapshotLoads)) {
+                    throw new Error('Storage readback failed');
+                  }
+                  window.snapshotReady = true;
+                } catch (error) {
+                  window.snapshotError = String(error);
+                }
                 """.utf8), mime: "text/javascript"),
             "assets/test.txt": DevelopmentCache.Entry(data: Data("snapshot-resource".utf8), mime: "text/plain")
         ]
@@ -47,18 +57,35 @@ final class DevelopmentViewTests: XCTestCase {
     }
 
     @MainActor
-    private func waitForSnapshot(_ web: WKWebView, path: String) async throws {
-        for _ in 0..<100 {
-            if let ready = try? await web.evaluateJavaScript("window.snapshotReady === true && location.pathname === '\(path)'"),
-               ready as? Bool == true { return }
+    private func waitForSnapshot(_ web: WKWebView, url: URL, round: Int, resource: Bool = false) async throws {
+        let deadline = ProcessInfo.processInfo.systemUptime + 20
+        let condition = resource ? "window.resourceText === 'snapshot-resource'" : "window.snapshotReady === true"
+        let probe = """
+            window.snapshotError || (\(condition) ? location.href : 'waiting for ' + location.href)
+            """
+        var last = "no script result"
+        var pending = false
+        // Keep the deadline active even if WebKit stops answering a JS evaluation.
+        while ProcessInfo.processInfo.systemUptime < deadline {
+            if last == url.absoluteString && web.url == url { return }
+            if !pending && web.url == url && !web.isLoading {
+                pending = true
+                web.evaluateJavaScript(probe) { value, error in
+                    last = error?.localizedDescription ?? (value as? String ?? "no script result")
+                    pending = false
+                }
+            }
             try await Task.sleep(nanoseconds: 50_000_000)
         }
-        XCTFail("Snapshot failed to load; simulated navigation may have been recursively intercepted")
+        let message = "Round \(round + 1), expected \(url), resource=\(resource), " +
+            "actual=\(web.url?.absoluteString ?? "nil"), loading=\(web.isLoading), pending=\(pending), last=\(last)"
+        throw NSError(domain: "SnapshotTimeout", code: 1, userInfo: [NSLocalizedDescriptionKey: message])
     }
 
     @MainActor
     func testPersistedSnapshotReopensAndNavigatesOnItsOriginalOrigin() async throws {
         let target = URL(string: "http://\(UUID().uuidString.lowercased()).invalid:5173/lingua/index.html?debug=1")!
+        let player = URL(string: "player.html?track=123", relativeTo: target)!.absoluteURL
         let file = try snapshot(target)
         let window = try self.window()
         let original = window.rootViewController
@@ -68,27 +95,24 @@ final class DevelopmentViewTests: XCTestCase {
             let controller = DevelopmentViewController(url: target)
             window.rootViewController = controller
             let web = try self.web(controller)
-            try await waitForSnapshot(web, path: "/lingua/index.html")
+            XCTAssertTrue(web.configuration.websiteDataStore.isPersistent)
+            try await waitForSnapshot(web, url: target, round: round)
             XCTAssertEqual(web.url, target)
             let homeLoads = try await web.evaluateJavaScript("window.snapshotLoads") as? Int
             let retained = try await web.evaluateJavaScript("localStorage.getItem('retained')") as? String
             XCTAssertEqual(homeLoads, round * 2 + 1)
             XCTAssertEqual(retained, round == 0 ? nil : "user-data")
             _ = try await web.evaluateJavaScript("localStorage.setItem('retained', 'user-data');document.querySelector('a').click();true")
-            try await waitForSnapshot(web, path: "/lingua/player.html")
-            XCTAssertEqual(web.url?.scheme, target.scheme)
-            XCTAssertEqual(web.url?.host, target.host)
+            try await waitForSnapshot(web, url: player, round: round)
+            XCTAssertEqual(web.url, player)
             let playerLoads = try await web.evaluateJavaScript("window.snapshotLoads") as? Int
             XCTAssertEqual(playerLoads, round * 2 + 2)
-            var fetched = false
-            _ = try await web.evaluateJavaScript("window.resourceText='';fetch('./assets/test.txt').then(r=>r.text()).then(t=>window.resourceText=t);true")
-            for _ in 0..<100 {
-                if try await web.evaluateJavaScript("window.resourceText") as? String == "snapshot-resource" {
-                    fetched = true; break
-                }
-                try await Task.sleep(nanoseconds: 50_000_000)
-            }
-            XCTAssertTrue(fetched, "Snapshot fetch must use the custom scheme under a subdirectory")
+            _ = try await web.evaluateJavaScript("""
+                fetch('./assets/test.txt').then(r => r.text()).then(t => window.resourceText = t)
+                  .catch(error => window.snapshotError = String(error));
+                true
+                """)
+            try await waitForSnapshot(web, url: player, round: round, resource: true)
             window.rootViewController = original
         }
     }

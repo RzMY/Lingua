@@ -158,7 +158,8 @@ test('GitHub workflow exposes Android, signed iOS and update artifacts with no c
   const ios = workflow.jobs.ios.steps.find((s) => s.name === 'Export signed IPA when credentials are configured');
   assert.match(ios.run, /IOS_CERTIFICATE_BASE64/);
   assert.match(ios.run, /mobile\/scripts\/ios-release\.py/);
-  assert.ok(workflow.jobs.ios.env.IOS_CERTIFICATE_BASE64);
+  assert.ok(ios.env.IOS_CERTIFICATE_BASE64);
+  assert.equal(ios.if, "env.SIGN_RELEASE == 'true'");
   const unsignedIpa = workflow.jobs.ios.steps.find((s) => s.name === 'Package unsigned IPA');
   assert.match(unsignedIpa.if, /hashFiles\('ios\/App\/build\/ipa\/Lingua\.ipa'\) == ''/);
   assert.match(unsignedIpa.env.APP_PATH, /Release-iphoneos\/App\.app/);
