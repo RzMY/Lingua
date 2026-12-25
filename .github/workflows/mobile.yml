@@ -20,7 +20,7 @@ env:
   SIGN_RELEASE: ${{ github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v') || inputs.sign) }}
 
 concurrency:
-  group: mobile-comparison-${{ github.ref }}
+  group: mobile-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' || github.ref == 'refs/heads/main' }}
 
 jobs:
@@ -138,7 +138,19 @@ jobs:
           xcode-version: '26.0'
       - &sync-ios
         name: Prepare iOS project
-        run: npm ci && npm run mobile:permissions && npm run mobile:build && npx cap sync ios
+        id: prepare
+        run: |
+          set -euo pipefail
+          npm ci
+          npm run mobile:permissions
+          npm run mobile:build
+          npx cap sync ios
+          echo "xcode=$(xcodebuild -version | awk '/^Build version/ {print $3}')" >> "$GITHUB_OUTPUT"
+      - name: Cache Swift packages
+        uses: actions/cache@v6
+        with: &swift-cache
+          path: ${{ runner.temp }}/SourcePackages
+          key: swiftpm-${{ runner.os }}-${{ runner.arch }}-${{ steps.prepare.outputs.xcode }}-${{ hashFiles('ios/App/App.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved', 'ios/App/CapApp-SPM/Package.swift', 'package-lock.json') }}
       - name: Verify native speech PCM encoding
         # This test uses the production PCM encoder and verifies encoded sample amplitudes.
         run: |
@@ -149,14 +161,8 @@ jobs:
         run: |
           swiftc -swift-version 5 ios/App/App/DevelopmentCache.swift tests/ios/DevelopmentCacheTests.swift -o "$RUNNER_TEMP/development-cache-tests"
           "$RUNNER_TEMP/development-cache-tests"
-      - name: Compile iOS application without signing
-        run: >-
-          xcodebuild -project ios/App/App.xcodeproj -scheme App
-          -configuration Release -destination 'generic/platform=iOS'
-          -derivedDataPath ios/App/build CODE_SIGNING_ALLOWED=NO build
-      - name: Inspect Xcode dependency versions
-        run: find ios/App -name Package.resolved -not -path '*/build/*' -print -exec cat {} \;
       - name: Export signed IPA when credentials are configured
+        id: export
         if: env.SIGN_RELEASE == 'true'
         env:
           IOS_CERTIFICATE_BASE64: ${{ secrets.IOS_CERTIFICATE_BASE64 }}
@@ -170,11 +176,16 @@ jobs:
             exit 0
           fi
           python3 mobile/scripts/ios-release.py
-          # Xcode normally names the export App.ipa. Normalize before unsigned fallback.
-          find ios/App/build/ipa -maxdepth 1 -name '*.ipa' -exec cp {} "$RUNNER_TEMP/Lingua.ipa" \;
-          mv "$RUNNER_TEMP/Lingua.ipa" ios/App/build/ipa/Lingua.ipa
+          echo "signed=true" >> "$GITHUB_OUTPUT"
+      - name: Compile iOS application without signing
+        if: steps.export.outputs.signed != 'true'
+        run: >-
+          xcodebuild -project ios/App/App.xcodeproj -scheme App
+          -configuration Release -destination 'generic/platform=iOS'
+          -disableAutomaticPackageResolution -clonedSourcePackagesDirPath "$RUNNER_TEMP/SourcePackages"
+          -derivedDataPath ios/App/build CODE_SIGNING_ALLOWED=NO build
       - name: Package unsigned IPA
-        if: hashFiles('ios/App/build/ipa/Lingua.ipa') == ''
+        if: steps.export.outputs.signed != 'true'
         env:
           APP_PATH: ios/App/build/Build/Products/Release-iphoneos/App.app
         run: |
@@ -197,16 +208,22 @@ jobs:
       - *node-ios
       - *xcode
       - *sync-ios
-      - name: Start iOS Simulator
+      # The packaging job populates a cold cache. Avoid two simultaneous saves.
+      - name: Restore Swift packages
+        uses: actions/cache/restore@v6
+        with: *swift-cache
+      - name: Select iOS Simulator
         timeout-minutes: 3
         run: python3 mobile/scripts/ios-simulator.py
       - name: Build simulator tests
         run: >-
           xcodebuild -project ios/App/App.xcodeproj -scheme DevelopmentViewTests
           -configuration Debug -destination "platform=iOS Simulator,id=$SIMULATOR_ID"
+          -disableAutomaticPackageResolution -clonedSourcePackagesDirPath "$RUNNER_TEMP/SourcePackages"
           -derivedDataPath ios/App/build-simulator CODE_SIGNING_ALLOWED=NO build-for-testing
-      - name: Wait for iOS Simulator
-        timeout-minutes: 10
+      # A cold simulator competes with package resolution and compilation on hosted Macs.
+      - name: Boot iOS Simulator and wait for readiness
+        timeout-minutes: 15
         run: xcrun simctl bootstatus "$SIMULATOR_ID" -b
       - name: Verify cached development entry and recovery in iOS Simulator
         run: |

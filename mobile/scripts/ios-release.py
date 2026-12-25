@@ -13,6 +13,13 @@ def run(*args, **kwargs):
     return subprocess.run(args, check=True, **kwargs)
 
 
+def normalize_export(directory):
+    packages = list(directory.glob('*.ipa'))
+    if len(packages) != 1 or not packages[0].is_file() or not packages[0].stat().st_size:
+        raise RuntimeError('Expected one non-empty IPA from Xcode')
+    packages[0].rename(directory / 'Lingua.ipa')
+
+
 def main():
     keys = ('IOS_CERTIFICATE_BASE64', 'IOS_PROVISION_PROFILE_BASE64', 'IOS_TEAM_ID')
     if not any(os.environ.get(key) for key in keys):
@@ -58,6 +65,8 @@ def main():
             archive = str(Path('ios/App/build/Lingua.xcarchive').resolve())
             identity = 'Apple Development' if method == 'debugging' else 'Apple Distribution'
             run('xcodebuild', '-project', 'ios/App/App.xcodeproj', '-scheme', 'App', '-configuration', 'Release',
+                '-disableAutomaticPackageResolution', '-clonedSourcePackagesDirPath',
+                str(Path(os.environ.get('RUNNER_TEMP', tempfile.gettempdir())) / 'SourcePackages'),
                 '-destination', 'generic/platform=iOS', '-archivePath', archive,
                 'CODE_SIGN_STYLE=Manual', f'DEVELOPMENT_TEAM={team}', f'CODE_SIGN_IDENTITY={identity}',
                 f'PROVISIONING_PROFILE_SPECIFIER={profile_id}', f'OTHER_CODE_SIGN_FLAGS=--keychain {keychain}', 'archive')
@@ -66,6 +75,7 @@ def main():
                 'provisioningProfiles': {bundle: profile_id}, 'uploadSymbols': False, 'destination': 'export'}))
             run('xcodebuild', '-exportArchive', '-archivePath', archive, '-exportPath', 'ios/App/build/ipa',
                 '-exportOptionsPlist', str(options))
+            normalize_export(Path('ios/App/build/ipa'))
         finally:
             if installed_profile and installed_profile.exists():
                 installed_profile.unlink()

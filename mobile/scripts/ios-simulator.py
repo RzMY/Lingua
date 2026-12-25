@@ -1,4 +1,4 @@
-"""Start one available iPhone early, then reuse its UDID for the whole CI job."""
+"""Select a single available iPhone for the build, boot and XCTest steps."""
 import json
 import os
 import re
@@ -34,8 +34,6 @@ def main():
     devices = json.loads(subprocess.check_output(['xcrun', 'simctl', 'list', 'devices', 'available', '-j']))
     version, name, udid, state = select_iphone(devices['devices'], sdk)
     print(f'{name} / iOS {version[0]}.{version[1]} / SDK {sdk} / {udid} / {state}', flush=True)
-    if state not in ('Booted', 'Booting'):
-        subprocess.run(['xcrun', 'simctl', 'boot', udid], check=True)
     with open(os.environ['GITHUB_ENV'], 'a', encoding='utf-8') as env:
         print(f'SIMULATOR_ID={udid}', file=env)
 

@@ -45,17 +45,13 @@ class SimulatorTests(unittest.TestCase):
         groups[runtime('18-10-1')] = [device('iPhone 16')]
         self.assertEqual(simulator.select_iphone(groups, '26.0.1')[0], (18, 10))
 
-    def test_boot_and_tests_use_the_same_device(self):
-        for state in ('Shutdown', 'Booting', 'Booted'):
-            with self.subTest(state=state), tempfile.TemporaryDirectory() as folder:
-                env = Path(folder) / 'env'
-                listing = {'devices': {runtime('18-5'): [device('iPhone', state)]}}
-                with patch.dict(os.environ, GITHUB_ENV=str(env)), \
-                     patch.object(simulator.subprocess, 'check_output', side_effect=['26.0', json.dumps(listing)]), \
-                     patch.object(simulator.subprocess, 'run') as run:
-                    simulator.main()
-                if state == 'Shutdown':
-                    run.assert_called_once_with(['xcrun', 'simctl', 'boot', 'id-iPhone'], check=True)
-                else:
-                    run.assert_not_called()
-                self.assertEqual(env.read_text(), 'SIMULATOR_ID=id-iPhone\n')
+    def test_export_udid_without_booting_during_compilation(self):
+        with tempfile.TemporaryDirectory() as folder:
+            env = Path(folder) / 'env'
+            listing = {'devices': {runtime('18-5'): [device('iPhone')]}}
+            with patch.dict(os.environ, GITHUB_ENV=str(env)), \
+                 patch.object(simulator.subprocess, 'check_output', side_effect=['26.0', json.dumps(listing)]), \
+                 patch.object(simulator.subprocess, 'run') as run:
+                simulator.main()
+            run.assert_not_called()
+            self.assertEqual(env.read_text(), 'SIMULATOR_ID=id-iPhone\n')

@@ -78,16 +78,16 @@ test('persisted iOS development snapshots are covered by native controller tests
   const workflow = parse((await read('.github/workflows/mobile.yml')).toString());
   const simulator = workflow.jobs['ios-simulator'];
   const commands = simulator.steps.map((s) => s.run ?? '');
-  const boot = commands.findIndex((s) => s.includes('ios-simulator.py'));
+  const select = commands.findIndex((s) => s.includes('ios-simulator.py'));
   const build = commands.findIndex((s) => s.includes('build-for-testing'));
   const wait = commands.findIndex((s) => s.includes('simctl bootstatus'));
   const run = commands.findIndex((s) => s.includes('test-without-building'));
-  assert.ok(boot >= 0 && boot < build && build < wait && wait < run);
+  assert.ok(select >= 0 && select < build && build < wait && wait < run);
   assert.match(commands[build], /-scheme DevelopmentViewTests/);
   assert.match(commands[build], /-configuration Debug/);
   assert.match(commands[build], /CODE_SIGNING_ALLOWED=NO/);
   for (const i of [build, run]) assert.match(commands[i], /platform=iOS Simulator,id=\$SIMULATOR_ID/);
-  assert.match(commands[wait], /"\$SIMULATOR_ID"/);
+  assert.match(commands[wait], /"\$SIMULATOR_ID" -b/);
   assert.ok(simulator.steps[wait]['timeout-minutes'] > 0);
   assert.match(commands[run], /-xctestrun ios\/App\/build-simulator\/Build\/Products\/DevelopmentViewTests_/);
   assert.match(commands[run], /-parallel-testing-enabled NO/);
@@ -144,7 +144,9 @@ test('mobile release contains complete application assets and produces identical
 });
 test('GitHub workflow exposes Android, signed iOS and update artifacts with no credentials required for PR checks', async () => {
   const workflow = parse((await read('.github/workflows/mobile.yml')).toString());
-  assert.ok(workflow.on.workflow_dispatch !== undefined);
+  assert.equal(workflow.on.workflow_dispatch.inputs.sign.default, false);
+  assert.match(workflow.env.SIGN_RELEASE, /github\.event_name != 'pull_request' && \(/);
+  assert.match(workflow.env.SIGN_RELEASE, /refs\/heads\/main.*refs\/tags\/v.*inputs.sign/);
   assert.deepEqual(Object.keys(workflow.jobs), ['frontend', 'android', 'ios', 'ios-simulator', 'publish']);
   for (const name of ['frontend', 'android', 'ios']) assert.ok(workflow.jobs[name].steps.some((s) => s.uses === 'actions/upload-artifact@v4'));
   assert.equal(workflow.on.release, undefined);
@@ -154,6 +156,10 @@ test('GitHub workflow exposes Android, signed iOS and update artifacts with no c
   assert.deepEqual(workflow.jobs.publish.needs, ['frontend', 'android', 'ios', 'ios-simulator']);
   for (const name of ['android', 'ios', 'ios-simulator']) assert.equal(workflow.jobs[name].needs, 'frontend');
   assert.match(workflow.jobs.publish.if, /pull_request/);
+  assert.match(workflow.jobs.publish.if, /refs\/heads\/main.*refs\/tags\/v/);
+  assert.doesNotMatch(workflow.jobs.publish.if, /inputs\.sign|always\(\)/);
+  const androidSigning = workflow.jobs.android.steps.find((s) => s.name === 'Configure optional release signing');
+  assert.equal(androidSigning.if, "env.SIGN_RELEASE == 'true'");
   const androidSetup = workflow.jobs.android.steps.find((s) => s.uses === 'android-actions/setup-android@v3');
   assert.doesNotMatch(androidSetup.with.packages, /(?:^|\s)tools(?:\s|$)/);
   assert.match(androidSetup.with.packages, /platforms;android-36/);
@@ -173,8 +179,13 @@ test('GitHub workflow exposes Android, signed iOS and update artifacts with no c
   assert.match(ios.run, /mobile\/scripts\/ios-release\.py/);
   assert.ok(ios.env.IOS_CERTIFICATE_BASE64);
   assert.equal(ios.if, "env.SIGN_RELEASE == 'true'");
+  assert.match(ios.run, /ios-release\.py\s+echo "signed=true" >> "\$GITHUB_OUTPUT"/);
+  const compile = workflow.jobs.ios.steps.find((s) => s.name === 'Compile iOS application without signing');
+  assert.match(compile.run, /-configuration Release .*generic\/platform=iOS/);
+  assert.match(compile.run, /CODE_SIGNING_ALLOWED=NO build/);
+  assert.equal(compile.if, "steps.export.outputs.signed != 'true'");
   const unsignedIpa = workflow.jobs.ios.steps.find((s) => s.name === 'Package unsigned IPA');
-  assert.match(unsignedIpa.if, /hashFiles\('ios\/App\/build\/ipa\/Lingua\.ipa'\) == ''/);
+  assert.equal(unsignedIpa.if, compile.if);
   assert.match(unsignedIpa.env.APP_PATH, /Release-iphoneos\/App\.app/);
   assert.match(unsignedIpa.run, /ditto .*ios\/App\/build\/ipa\/Lingua\.ipa/);
   const ipa = workflow.jobs.ios.steps.find((s) => s.uses === 'actions/upload-artifact@v4');
@@ -186,4 +197,24 @@ test('GitHub workflow exposes Android, signed iOS and update artifacts with no c
   assert.equal(config.server.url, undefined);
   assert.equal(config.appName, 'Lingua');
   assert.equal(config.ios.contentInset, 'never');
+});
+
+test('iOS builds use the same locked Swift packages and cache only those dependencies', async () => {
+  const { jobs } = parse((await read('.github/workflows/mobile.yml')).toString());
+  const lock = 'ios/App/App.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved';
+  const { pins } = JSON.parse(await read(lock));
+  assert.ok(pins.length > 0);
+  for (const { state } of pins) assert.match(state.revision, /^[0-9a-f]{40}$/);
+  const cache = jobs.ios.steps.find((s) => s.uses?.startsWith('actions/cache@'));
+  const restore = jobs['ios-simulator'].steps.find((s) => s.uses?.startsWith('actions/cache/restore@'));
+  assert.deepEqual(restore.with, cache.with);
+  assert.equal(cache.with.path, '${{ runner.temp }}/SourcePackages');
+  for (const part of [lock, 'Package.swift', 'package-lock.json', 'runner.arch', 'steps.prepare.outputs.xcode']) {
+    assert.ok(cache.with.key.includes(part), part);
+  }
+  for (const job of [jobs.ios, jobs['ios-simulator']]) {
+    assert.match(job.steps.find((s) => s.id === 'prepare').run, /npx cap sync ios/);
+    const compile = job.steps.find((s) => s.run?.includes('xcodebuild -project'));
+    assert.match(compile.run, /-disableAutomaticPackageResolution -clonedSourcePackagesDirPath "\$RUNNER_TEMP\/SourcePackages"/);
+  }
 });
