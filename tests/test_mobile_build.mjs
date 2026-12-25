@@ -60,6 +60,10 @@ test('iOS playback uses a valid shared audio category and retains the caption co
   assert.doesNotMatch(speech, /usesApplicationAudioSession = false/);
   assert.match(audio, /audiovisualBackgroundPlaybackPolicy = \.continuesIfPossible/);
   assert.match(audio, /mediaType == \.video \{ track.isEnabled = false/);
+  assert.match(audio, /mediaServicesWereResetNotification/);
+  assert.match(audio, /guard appActive \|\| event != "timeupdate" else \{ return \}\s+var state = snapshot\(\)/);
+  assert.match(audio, /"m4b"/);
+  assert.match(audio, /removeTarget\(\$0\.1\)[\s\S]*?isEnabled = false/);
   assert.match(captions, /pictureInPictureControllerDidStopPictureInPicture[\s\S]*?finish\(reuse: true\)/);
   assert.match(captions, /if !reuse \|\| retiring \{/);
 });

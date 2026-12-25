@@ -22,6 +22,8 @@ export function errorMessage(error, fallback = '操作失败，请重试') {
     OVERLAY_PERMISSION: '请在系统设置中允许 Lingua 显示在其他应用上层，然后重试字幕小窗',
     OVERLAY_SETTINGS: '无法打开悬浮窗设置，请到系统设置中允许 Lingua 显示在其他应用上层',
     AUDIO_STALE: '当前音频已切换，请重新播放',
+    AUDIO_RESET: '系统音频服务已重置，请重新打开媒体后重试',
+    AUDIO_DECODE: '无法解码音频，请检查文件格式或重新导入',
   };
   if (Object.hasOwn(messages, error?.code)) return messages[error.code];
   if (Object.hasOwn(messages, error?.name)) return messages[error.name];

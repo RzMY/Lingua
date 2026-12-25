@@ -1,5 +1,6 @@
 import AVFoundation
 import Capacitor
+import MediaPlayer
 import XCTest
 @testable import App
 
@@ -100,28 +101,99 @@ final class PlaybackInterruptionTests: XCTestCase {
                 success: { result, _ in continuation.resume(returning: result?.data ?? [:]) },
                 error: { error in
                     let message = error?.message ?? "Plugin call failed"
-                    continuation.resume(throwing: NSError(domain: "PlaybackTests", code: 1,
+                    continuation.resume(throwing: NSError(domain: error?.code ?? "PlaybackTests", code: 1,
                         userInfo: [NSLocalizedDescriptionKey: message]))
                 }))
         }
     }
 
-    private func prepare() async throws {
+    private func upload() async throws {
         let wav = try SpeechPCM.wav(Array(repeating: 0, count: 80_000), sampleRate: 8000, channels: 1, gain: 1)
         try await call(audio.begin, ["size": wav.count, "extension": "wav"])
         addTeardownBlock { @MainActor [self] in try await call(audio.release) }
         try await call(audio.append, ["offset": 0, "data": wav.base64EncodedString()])
+    }
+
+    private func prepare() async throws {
+        try await upload()
         try await call(audio.prepare)
     }
 
-    private func command(_ action: String) async throws {
+    func testOrderedChunksRejectGapsAndIncompleteFilesWithoutAdvancing() async throws {
+        let wav = try SpeechPCM.wav(Array(repeating: 0, count: 220_000), sampleRate: 8000, channels: 1, gain: 1)
+        try await call(audio.begin, ["size": wav.count, "extension": "wav"])
+        addTeardownBlock { @MainActor [self] in try await call(audio.release) }
+        let split = 384 * 1024
+        let first = wav.prefix(split).base64EncodedString()
+        let last = wav.dropFirst(split).base64EncodedString()
+        do {
+            try await call(audio.append, ["offset": split, "data": last])
+            XCTFail("A missing prefix must be rejected")
+        } catch { XCTAssertNil(audio.player) }
+        try await call(audio.append, ["offset": 0, "data": first])
+        do {
+            try await call(audio.prepare)
+            XCTFail("An incomplete transfer cannot start playback")
+        } catch { XCTAssertNil(audio.player) }
+        try await call(audio.append, ["offset": split, "data": last])
+        let state = try await call(audio.prepare)
+        XCTAssertEqual(state["ready"] as? Bool, true)
+        let url = try XCTUnwrap((audio.player?.currentItem?.asset as? AVURLAsset)?.url)
+        XCTAssertEqual(try Data(contentsOf: url), wav)
+        try await call(audio.release)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: url.path))
+    }
+
+    func testReleaseWhileFinishingUploadCannotPrepareRetiredFile() async throws {
+        try await upload()
+        do {
+            try await call({ pending in
+                audio.prepare(pending)
+                // Both operations are on main before the writer can return to it.
+                audio.release(CAPPluginCall(callbackId: "release", methodName: "release",
+                    options: ["session": session], success: { _, _ in }, error: { _ in XCTFail("Release failed") }))
+            })
+            XCTFail("The pending prepare call must fail")
+        } catch { XCTAssertEqual((error as NSError).domain, "AUDIO_STALE") }
+        XCTAssertNil(audio.player)
+        try await prepare()
+        try await checkPaused(true)
+    }
+
+    @discardableResult
+    private func command(_ action: String, _ fields: [String: Any] = [:]) async throws -> [String: Any] {
         revision += 1
-        try await call(audio.command, ["action": action, "revision": revision])
+        return try await call(audio.command, fields.merging(["action": action, "revision": revision]) { _, new in new })
     }
 
     private func checkPaused(_ expected: Bool, line: UInt = #line) async throws {
         let state = try await call(audio.state)
         XCTAssertEqual(state["paused"] as? Bool, expected, line: line)
+    }
+
+    func testPlayingClockWaitsForActualProgress() async throws {
+        try await prepare()
+        var state = try await command("play")
+        let deadline = ProcessInfo.processInfo.systemUptime + 5
+        while (state["position"] as? Double) == 0 {
+            XCTAssertEqual(state["paused"] as? Bool, false)
+            XCTAssertEqual(state["waiting"] as? Bool, true)
+            guard ProcessInfo.processInfo.systemUptime < deadline else { return XCTFail("Clock did not start") }
+            try await Task.sleep(nanoseconds: 20_000_000)
+            state = try await call(audio.state)
+        }
+        XCTAssertGreaterThan(try XCTUnwrap(state["position"] as? Double), 0)
+        XCTAssertEqual(state["waiting"] as? Bool, false)
+    }
+
+    func testPausedSeeksWithinOneSecondUpdateNowPlaying() async throws {
+        try await prepare()
+        for target in [2.1, 2.8] {
+            try await command("seek", ["position": target])
+            let info = try XCTUnwrap(MPNowPlayingInfoCenter.default().nowPlayingInfo)
+            let elapsed = try XCTUnwrap(info[MPNowPlayingInfoPropertyElapsedPlaybackTime] as? Double)
+            XCTAssertEqual(elapsed, target, accuracy: 0.01)
+        }
     }
 
     func testLateAndDuplicateEndsCannotPauseNewPlayback() async throws {
@@ -166,8 +238,7 @@ final class PlaybackInterruptionTests: XCTestCase {
     func testInFlightSeekDoesNotReportAnUnexpectedPause() async throws {
         try await prepare()
         try await command("play")
-        revision += 1
-        let state = try await call(audio.command, ["action": "seek", "position": 4.0, "revision": revision])
+        let state = try await command("seek", ["position": 4.0])
         XCTAssertEqual(state["seeking"] as? Bool, true)
         XCTAssertEqual(state["paused"] as? Bool, false)
     }
@@ -180,11 +251,71 @@ final class PlaybackInterruptionTests: XCTestCase {
         player.pause() // Simulate a stop without a bridge command.
         try await checkPaused(true)
         XCTAssertEqual(AudioPlayerPlugin.clock(session: session)?.paused, true)
+        try await command("rate", ["rate": 1.5])
+        try await checkPaused(true)
+        XCTAssertEqual(player.rate, 0)
         try await command("play")
         try await checkPaused(false)
+        XCTAssertEqual(player.rate, 1.5)
+        player.pause()
+        let seeking = try await command("seek", ["position": 3.0])
+        XCTAssertEqual(seeking["paused"] as? Bool, true)
+    }
+
+    func testMediaServicesResetRetiresPlayerAndSurvivesMissedBridgeEvent() async throws {
+        try await prepare()
+        try await command("play")
+        let oldItem = try XCTUnwrap(audio.player?.currentItem)
+        try await command("seek", ["position": 4.0])
+        NotificationCenter.default.post(name: AVAudioSession.mediaServicesWereResetNotification,
+                                        object: AVAudioSession.sharedInstance())
+        let state = try await call(audio.state)
+        XCTAssertEqual(state["paused"] as? Bool, true)
+        XCTAssertEqual(state["ready"] as? Bool, false)
+        XCTAssertEqual(state["seeking"] as? Bool, false)
+        XCTAssertEqual(state["event"] as? String, "error")
+        XCTAssertEqual(state["code"] as? String, "AUDIO_RESET")
+        XCTAssertNil(audio.player)
+        XCTAssertEqual(AudioPlayerPlugin.clock(session: session)?.paused, true)
+        XCTAssertFalse(MPRemoteCommandCenter.shared().playCommand.isEnabled)
+        do {
+            try await command("play")
+            XCTFail("A reset player cannot be reused")
+        } catch { XCTAssertEqual((error as NSError).domain, "AUDIO_RESET") }
+
+        try await prepare()
+        try await command("play")
+        NotificationCenter.default.post(name: .AVPlayerItemFailedToPlayToEndTime, object: oldItem)
+        try await checkPaused(false)
+        XCTAssertTrue(MPRemoteCommandCenter.shared().playCommand.isEnabled)
+    }
+
+    func testPlaybackFailureCannotBeResumedByAnInterruptionEnd() async throws {
+        try await prepare()
+        try await command("play")
+        let item = try XCTUnwrap(audio.player?.currentItem)
+        interrupt(.began)
+        NotificationCenter.default.post(name: .AVPlayerItemFailedToPlayToEndTime, object: item)
+        interrupt(.ended, options: .shouldResume)
+        let state = try await call(audio.state)
+        XCTAssertEqual(state["code"] as? String, "AUDIO_DECODE")
+        XCTAssertEqual(state["paused"] as? Bool, true)
+        XCTAssertEqual(state["ready"] as? Bool, false)
+        XCTAssertNil(audio.player)
+    }
+
+    func testMediaServicesResetCompletesPendingSpeech() async {
+        await checkSpeechCancellation {
+            NotificationCenter.default.post(name: AVAudioSession.mediaServicesWereResetNotification,
+                                            object: AVAudioSession.sharedInstance())
+        }
     }
 
     func testSpeechIgnoresInterruptionEndButStopsOnBegin() async {
+        await checkSpeechCancellation { interrupt(.began) }
+    }
+
+    private func checkSpeechCancellation(_ cancel: () -> Void) async {
         let speech = SpeechAudioPlugin()
         speech.load()
         var result: String?
@@ -199,7 +330,7 @@ final class PlaybackInterruptionTests: XCTestCase {
         withExtendedLifetime(speech) {
             interrupt(.ended)
             XCTAssertNil(result)
-            interrupt(.began)
+            cancel()
             XCTAssertEqual(result, "SPEECH_CANCELLED")
         }
     }

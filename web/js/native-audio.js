@@ -1,7 +1,9 @@
 /** HTMLMediaElement-shaped clock/control adapter for the iOS AVPlayer bridge. */
 import { clamp, randomId } from './util.js';
+import { errorMessage } from './errors.js';
 
 const CHUNK = 384 * 1024;
+const playbackFailed = (value) => value?.code === 'AUDIO_RESET' || value?.code === 'AUDIO_DECODE';
 const base64 = (blob) => new Promise((resolve, reject) => {
   const reader = new FileReader();
   reader.onload = () => resolve(String(reader.result).split(',')[1]);
@@ -61,7 +63,7 @@ export class NativeAudio extends EventTarget {
     return clamp(this._position + advance, 0, Number.isFinite(this.duration) ? this.duration : Infinity);
   }
   set currentTime(value) {
-    if (!Number.isFinite(value)) return;
+    if (!Number.isFinite(value) || playbackFailed(this.error)) return;
     this._position = clamp(value, 0, Number.isFinite(this.duration) ? this.duration : Infinity);
     this._anchor = performance.now(); this.seeking = true; this.ended = false;
     this._emit('seeking');
@@ -76,36 +78,55 @@ export class NativeAudio extends EventTarget {
   }
   _emit(type) { this.dispatchEvent(new Event(type)); }
   _fail(error) {
-    if (error?.name === 'AbortError') return;
+    // A failed attach clears src and stores its rejection before _restore reports it.
+    if (error?.name === 'AbortError' || (this.src && playbackFailed(this.error))) return;
+    if (playbackFailed(error)) {
+      this.readyState = 0; this.seeking = false; this._waiting = false;
+    }
     this.error = error; this.paused = true; this._emit('pause'); this._emit('error');
   }
   _accept(state) {
-    if (!state || state.session !== this.src || state.revision < this._revision || state.serial <= this._serial) return;
+    if (!state || state.session !== this.src || state.serial <= this._serial || playbackFailed(this.error)) return;
+    // A queued command supersedes older progress, but cannot revive a failed iOS session.
+    if (state.revision < this._revision && !(state.event === 'error' && playbackFailed(state))) return;
     this._serial = state.serial;
     const before = { paused: this.paused, ended: this.ended, seeking: this.seeking, waiting: this._waiting, rate: this._rate };
     this._position = state.position; this.duration = state.duration; this._rate = state.rate;
     this._anchor = performance.now(); this.paused = state.paused; this.ended = state.ended;
     this.seeking = state.seeking; this._waiting = state.waiting; this.readyState = state.ready ? 4 : 0;
-    if (state.event === 'error') { this._fail(Error('原生音频解码失败')); return; }
+    if (state.event === 'error') {
+      const error = Error(errorMessage({ code: state.code }, '原生音频解码失败'));
+      if (state.code) error.code = state.code;
+      this._fail(error); return;
+    }
     if (before.rate !== this._rate) this._emit('ratechange');
     if (before.paused !== this.paused) this._emit(this.paused ? 'pause' : 'play');
-    if (before.waiting !== this._waiting) this._emit(this._waiting ? 'waiting' : 'playing');
+    if (!before.waiting && this._waiting) this._emit('waiting');
+    if (before.waiting && !this._waiting && !this.paused && !this.seeking) this._emit('playing');
     if (before.seeking !== this.seeking) this._emit(this.seeking ? 'seeking' : 'seeked');
     if (!before.ended && this.ended) this._emit('ended');
     this._emit('timeupdate');
   }
   _command(action, fields = {}) {
-    if (!this.src || !this.readyState) return Promise.reject(Error('音频尚未准备好'));
+    if (!this.src || !this.readyState) return Promise.reject(this.error || Error('音频尚未准备好'));
     const session = this.src, revision = ++this._revision;
     const task = this._queue.catch(() => {}).then(async () => {
       if (session !== this.src) throw new DOMException('Audio changed', 'AbortError');
+      if (playbackFailed(this.error)) throw this.error;
       let state;
       try { state = await this.bridge.command({ session, revision, action, ...fields }); }
       catch (error) {
         if (session !== this.src) throw new DOMException('Audio changed', 'AbortError');
+        if (playbackFailed(error)) {
+          // A rejected command can reach WebKit before the failure event.
+          this._accept(error.data?.state);
+          this._fail(error);
+        }
         throw error;
       }
-      this._accept(state); return state;
+      this._accept(state);
+      if (session === this.src && playbackFailed(this.error)) throw this.error;
+      return state;
     });
     this._queue = task; return task;
   }
@@ -141,7 +162,9 @@ export class NativeAudio extends EventTarget {
         await this.bridge.append({ session, offset, data });
       }
       current(); const state = await this.bridge.prepare({ session }); current();
-      this._accept(state); this._emit('loadedmetadata'); this._emit('canplay');
+      this._accept(state);
+      if (playbackFailed(this.error)) throw this.error;
+      this._emit('loadedmetadata'); this._emit('canplay');
     } catch (error) {
       await this.bridge.release({ session }).catch(() => {});
       if (generation === this._generation) { this.src = ''; this.readyState = 0; this.error = error; this._blob = null; }

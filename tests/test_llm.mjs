@@ -95,6 +95,7 @@ test('platform and native error codes preserve the recovery action and hide inte
   const timeout = Object.assign(new Error('原生回调缺失（PIP_START_NO_CALLBACK）'), { code: 'PIP_START_NO_CALLBACK' });
   assert.match(errorMessage(timeout), /启动超时.*重试/);
   assert.doesNotMatch(errorMessage(timeout), /PIP_|回调|权限/);
+  assert.match(errorMessage(Object.assign(new Error('media services reset'), { code: 'AUDIO_RESET' })), /音频服务已重置/);
 });
 
 test('streaming errors after a partial answer stay visible without reflecting the error payload', async (t) => {

@@ -278,6 +278,15 @@ test('native system events control play state, finish state and buffering withou
   assert.equal(h.audio.ended, true);
 });
 
+test('stopping during output startup does not emit a spurious playing event', async (t) => {
+  const h = harness(t); await h.attach();
+  const events = [];
+  for (const name of ['waiting', 'pause', 'playing']) h.audio.addEventListener(name, () => events.push(name));
+  h.emit({ paused: false, waiting: true });
+  h.emit({ paused: true, waiting: false });
+  assert.deepEqual(events, ['waiting', 'pause']);
+});
+
 test('queued user commands ignore stale native snapshots and preserve final pause/seek intent', async (t) => {
   const h = harness(t); await h.attach();
   let release;
@@ -335,6 +344,18 @@ test('paused bfcache restoration preserves position, rate and loop without resum
   assert.equal(h.calls.at(-1)[1].action, 'loop'); assert.equal(h.calls.at(-1)[1].start, 20);
 });
 
+test('a failed prepare during page restoration still reports the native error', async (t) => {
+  const h = harness(t); await h.attach();
+  h.w.dispatchEvent(new h.w.Event('pagehide')); await flush();
+  h.bridge.prepare = async () => { throw Object.assign(Error('reset'), { code: 'AUDIO_RESET' }); };
+  const errors = [];
+  h.audio.addEventListener('error', () => errors.push(h.audio.error.code));
+  h.w.dispatchEvent(new h.w.Event('pageshow'));
+  for (let n = 0; n < 30 && !h.audio.error; n++) await flush();
+  assert.deepEqual(errors, ['AUDIO_RESET']);
+  assert.equal(h.audio.paused, true);
+});
+
 test('library-backed native sessions drop their source and reopen only the current file after page restore', async (t) => {
   const h = harness(t, {}, { video: true, reloadSource: async () => new h.w.Blob(['new']) });
   await h.attach();
@@ -381,6 +402,79 @@ test('native playback errors reach the user instead of being hidden by a synthet
   await controls.play();
   assert.match(h.w.document.getElementById('toast').textContent, /播放失败.*重试/);
   assert.doesNotMatch(h.w.document.getElementById('toast').textContent, /AVAudioSession/);
+});
+
+test('a reset during queued seeks stops the clock and video until a new session opens', async (t) => {
+  const h = harness(t, {}, { video: true });
+  await h.attach(); await h.audio.play();
+  const old = h.audio.src;
+  let errors = 0;
+  h.audio.addEventListener('error', () => errors++);
+  h.audio.currentTime = 16;
+  h.audio.currentTime = 22;
+  h.emit({ event: 'error', code: 'AUDIO_RESET', paused: true, ready: false, position: 12 });
+  assert.equal(h.audio.error?.code, 'AUDIO_RESET');
+  await flush();
+  assert.equal(h.calls.some(([name, value]) => name === 'command' && value.action === 'seek'), false);
+  assert.match(h.audio.error.message, /音频服务已重置/);
+  h.emit({ event: 'state', paused: false, ready: true, revision: 99 });
+  h.advance(1000);
+  assert.equal(h.audio.currentTime, 12);
+  assert.equal(h.audio.paused, true);
+  assert.equal(h.video.paused, true);
+  assert.equal(h.audio.seeking, false);
+  assert.equal(h.audio.readyState, 0);
+  await assert.rejects(h.audio.play(), { code: 'AUDIO_RESET' });
+  assert.equal(errors, 1);
+  await h.attach(); await h.audio.play();
+  h.emit({ session: old, event: 'error', code: 'AUDIO_RESET' });
+  assert.equal(h.audio.error, null);
+  assert.equal(h.audio.paused, false);
+});
+
+test('a command failure arriving before the reset event restores the confirmed position once', async (t) => {
+  const h = harness(t);
+  await h.attach();
+  let errors = 0;
+  h.audio.addEventListener('error', () => errors++);
+  const failure = { event: 'error', code: 'AUDIO_RESET', position: 8, ready: false, paused: true };
+  h.bridge.command = async () => {
+    const state = { ...h.state(), ...failure, serial: 3 };
+    throw Object.assign(Error('reset'), { code: failure.code, data: { state } });
+  };
+  h.audio.currentTime = 30;
+  await flush();
+  assert.equal(h.audio.currentTime, 8);
+  assert.equal(h.audio.seeking, false);
+  assert.equal(h.audio.readyState, 0);
+  h.emit(failure);
+  assert.equal(errors, 1);
+});
+
+test('a late play reply cannot override a reset that arrived while it was running', async (t) => {
+  const h = harness(t);
+  await h.attach();
+  let finish;
+  h.bridge.command = ({ revision }) => new Promise((resolve) => {
+    finish = () => resolve({ ...h.state(), revision, serial: 3, paused: false, ready: true, event: 'play' });
+  });
+  const pending = h.audio.play();
+  await flush();
+  h.emit({ event: 'error', code: 'AUDIO_RESET', ready: false, paused: true });
+  finish();
+  await assert.rejects(pending, { code: 'AUDIO_RESET' });
+  assert.equal(h.audio.paused, true);
+  assert.equal(h.audio.readyState, 0);
+});
+
+test('a missed failure event is recovered by a foreground state refresh', async (t) => {
+  const h = harness(t);
+  await h.attach(); await h.audio.play();
+  Object.assign(h.state(), { event: 'error', code: 'AUDIO_DECODE', paused: true, ready: false });
+  await h.audio.refresh();
+  assert.equal(h.audio.error?.code, 'AUDIO_DECODE');
+  assert.equal(h.audio.paused, true);
+  await assert.rejects(h.audio.play(), { code: 'AUDIO_DECODE' });
 });
 
 for (const position of [0, 37]) {
