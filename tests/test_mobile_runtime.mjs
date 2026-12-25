@@ -101,7 +101,6 @@ test('PCM speech is exposed only on supporting Android/iOS binaries and forwards
       const h = await harness({}, { platform, speechAudio: bridge }); t.after(h.close);
       const expected = supported;
       assert.equal(!!h.window.LinguaNative.speechAudio, expected);
-      assert.equal(h.window.LinguaNative.speechLoudness, false, 'older PCM binaries keep the gain contract');
       assert.equal(h.window.LinguaNative.speechVoices.length, expected ? 1 : 0);
       if (expected) {
         let detail;
@@ -115,12 +114,11 @@ test('PCM speech is exposed only on supporting Android/iOS binaries and forwards
   assert.equal(old.window.LinguaNative.speechAudio, null);
 });
 
-test('native loudness and external PCM are separately detected and gated by speech support', async (t) => {
+test('external PCM playback requires native speech support', async (t) => {
   for (const pcmVolume of [false, true]) {
     const h = await harness({}, { speechAudio: {
-      capabilities: async () => ({ pcmVolume, loudnessNormalization: true, externalPCM: true }), addListener: async () => {},
+      capabilities: async () => ({ pcmVolume, externalPCM: true }), addListener: async () => {},
     } }); t.after(h.close);
-    assert.equal(h.window.LinguaNative.speechLoudness, pcmVolume);
     assert.equal(h.window.LinguaNative.speechPCM, pcmVolume);
   }
 });

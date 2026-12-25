@@ -68,24 +68,20 @@ test('delayed mode restores per media even without manual reveal records', () =>
   assert.deepEqual(readTrackCfg('delayed-a').blindRead, { enabled: false, revealed: {} });
 });
 
-test('TTS calibration defaults lower, validates old/corrupt settings and stays global', () => {
-  assert.equal(settings.ttsCalibration, .5);
-  for (const invalid of [null, true, {}, [], '', 'bad']) {
-    saved.set(KEY, JSON.stringify({ ttsCalibration: invalid })); initSettings();
-    assert.equal(settings.ttsCalibration, .5);
-  }
-  setSetting('ttsCalibration', 2); assert.equal(settings.ttsCalibration, 1);
-  setSetting('ttsCalibration', 0); assert.equal(settings.ttsCalibration, .1);
-  setSetting('ttsCalibration', .357); assert.equal(settings.ttsCalibration, .36);
-  initSettings(); assert.equal(settings.ttsCalibration, .36);
-  initTrackCfg('calibration-a', 'en');
-  setTrackPronunciation({ source: 'standard', ttsCalibration: .9 });
-  assert.equal('ttsCalibration' in trackCfg.pronunciation, false);
-  const local = saved.get('linguatrack.track.calibration-a');
-  setSetting('ttsCalibration', .6);
-  initTrackCfg('calibration-b', 'ja');
-  assert.equal(settings.ttsCalibration, .6);
-  assert.equal(saved.get('linguatrack.track.calibration-a'), local);
+test('obsolete audio preferences are ignored on load and dropped on the next save', () => {
+  const key = 'linguatrack.track.legacy-speech';
+  saved.set(KEY, JSON.stringify({ ttsCalibration: .1, pronunciation: { volumeBalance: true, voices: { en: 'uk' } } }));
+  saved.set(key, JSON.stringify({ pronunciation: { volumeBalance: false, source: 'standard' } }));
+  initSettings();
+  initTrackCfg('legacy-speech', 'en');
+  assert.equal(settings.pronunciation.voices.en, 'uk');
+  assert.equal(trackCfg.pronunciation.source, 'standard');
+  assert.equal('ttsCalibration' in settings, false);
+  assert.equal('volumeBalance' in settings.pronunciation, false);
+  assert.equal('volumeBalance' in trackCfg.pronunciation, false);
+  setPronunciation({ autoPlay: true });
+  setTrackPronunciation({ onlineVoices: true });
+  for (const item of [KEY, key]) assert.doesNotMatch(saved.get(item), /ttsCalibration|volumeBalance/);
 });
 
 test('pronunciation inherits legacy defaults, stays isolated and survives unrelated audio edits', () => {
@@ -95,7 +91,7 @@ test('pronunciation inherits legacy defaults, stays isolated and survives unrela
   initTrackCfg('legacy', 'en', null, (...args) => changes.push(args));
   assert.deepEqual(trackCfg.pronunciation, settings.pronunciation);
   assert.notEqual(trackCfg.pronunciation.voices, settings.pronunciation.voices);
-  setTrackPronunciation({ autoPlay: false, volumeBalance: false, onlineVoices: false, voices: { en: 'us' } });
+  setTrackPronunciation({ autoPlay: false, onlineVoices: false, voices: { en: 'us' } });
   assert.deepEqual(changes.at(-1), ['pronunciation', trackCfg.pronunciation, false]);
   setTrackCfg('pos', 0);
   setTrackFontSize('textSize', 32);
@@ -111,10 +107,10 @@ test('pronunciation inherits legacy defaults, stays isolated and survives unrela
 
 test('corrupt pronunciation archives normalize safely and storage failure still permits edits', () => {
   saved.set('linguatrack.track.corrupt', JSON.stringify({ pronunciation: {
-    source: 'bad', autoPlay: 'false', volumeBalance: null, voices: [], speechRate: 2,
+    source: 'bad', autoPlay: 'false', voices: [], speechRate: 2,
   } }));
   initTrackCfg('corrupt', 'en');
-  assert.deepEqual(trackCfg.pronunciation, { source: 'audio', autoPlay: false, volumeBalance: true, onlineVoices: false, voices: {} });
+  assert.deepEqual(trackCfg.pronunciation, { source: 'audio', autoPlay: false, onlineVoices: false, voices: {} });
   const write = localStorage.setItem;
   localStorage.setItem = () => { throw Error('storage unavailable'); };
   try {

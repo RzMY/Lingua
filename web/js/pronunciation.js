@@ -1,12 +1,10 @@
 /** 词卡的独立片段播放器与浏览器 TTS。不会 seek 主播放器或写入学习进度。 */
 import { normalizePronunciation, speechLanguage } from './pronunciation-config.js';
-import { settings } from './settings.js';
 import { isIOS, randomId } from './util.js';
 import { nativeApp } from './native.js';
-import { speechLoudnessTarget } from './pronunciation-loudness.js';
 import { downloadedVoices, supportsVoicePacks, synthesizeVoicePack } from './voice-packs.js';
 import { packId } from './voice-pack-catalog.js';
-import { normalizedSpeechPCM, speechPCMBase64 } from './speech-pcm.js';
+import { playbackSamples, speechPCMBase64 } from './speech-pcm.js';
 import { preparePronunciationPlayback } from './playback-session.js';
 
 // WebKit cancellation reaches the platform synthesizer asynchronously. Share
@@ -146,9 +144,6 @@ export function createPronunciation({ track, sentence, word, audioRange, getAudi
           await resumed;
           if (!current()) return;
           if (context && context.state !== 'running') throw Error('浏览器阻止了发音，请再次点击「标准」');
-          // Read calibration and lesson volume at actual playback, after synthesis.
-          const target = prefs.volumeBalance
-            ? (track.pronunciationLoudness?.target?.(settings.ttsCalibration) ?? speechLoudnessTarget(undefined, undefined, settings.ttsCalibration)) : null;
           if (nativePCM) {
             const id = randomId(), release = cleanup;
             let completed = false;
@@ -161,15 +156,14 @@ export function createPronunciation({ track, sentence, word, audioRange, getAudi
               if (!completed) void nativePCM.cancel({ id }).catch(() => {});
             };
             try {
-              await nativePCM.playPCM({ id, sampleRate: rendered.sampleRate, pcm: speechPCMBase64(rendered.samples),
-                ...(target === null ? {} : { targetLufs: Number.isFinite(target) ? target : -100, muted: target === -Infinity }) });
+              await nativePCM.playPCM({ id, sampleRate: rendered.sampleRate, pcm: speechPCMBase64(rendered.samples) });
               completed = true; finish();
             } catch (error) {
               completed = true; finish(error?.code === 'SPEECH_CANCELLED' ? '' : (error?.message || '语音包音频播放失败'));
             }
             return;
           }
-          const samples = normalizedSpeechPCM(rendered.samples, rendered.sampleRate, target);
+          const samples = playbackSamples(rendered.samples, rendered.sampleRate);
           preparePronunciationPlayback();
           const buffer = context.createBuffer(1, samples.length, rendered.sampleRate);
           buffer.copyToChannel(samples, 0);
@@ -189,11 +183,6 @@ export function createPronunciation({ track, sentence, word, audioRange, getAudi
         if (nativeSpeech) {
           const id = randomId(), lang = speechLanguage(track.lang);
           const voice = selectSpeechVoice(lang, prefs.voices[lang], voices);
-          const volume = prefs.volumeBalance
-            ? (track.pronunciationLoudness?.volume?.() ?? 1) * settings.ttsCalibration : 1;
-          const target = prefs.volumeBalance && nativeApp()?.speechLoudness
-            ? (track.pronunciationLoudness?.target?.(settings.ttsCalibration) ?? speechLoudnessTarget(undefined, undefined, settings.ttsCalibration))
-            : null;
           let completed = false;
           const state = ({ detail }) => {
             if (current() && detail?.id === id && detail.state === 'playing') publish('playing', source);
@@ -205,8 +194,8 @@ export function createPronunciation({ track, sentence, word, audioRange, getAudi
             if (!completed) void nativeSpeech.cancel({ id }).catch(() => {});
           };
           try {
-            await nativeSpeech.speak({ id, text: word.text, lang: voice?.lang || lang, voiceURI: voice?.voiceURI || '', volume,
-              ...(target === null ? {} : { targetLufs: Number.isFinite(target) ? target : -100, muted: target === -Infinity }) });
+            // Installed SpeechAudio plugins require a volume argument.
+            await nativeSpeech.speak({ id, text: word.text, lang: voice?.lang || lang, voiceURI: voice?.voiceURI || '', volume: 1 });
             completed = true; finish();
           } catch (error) {
             completed = true;
@@ -219,7 +208,7 @@ export function createPronunciation({ track, sentence, word, audioRange, getAudi
         const voice = selectSpeechVoice(lang, prefs.voices[lang], voices);
         utterance.lang = voice?.lang || lang;
         if (voice) utterance.voice = voice;
-        utterance.rate = utterance.pitch = 1;
+        utterance.rate = utterance.pitch = utterance.volume = 1;
         let timeout = 0, restartTimer = 0, submitted = false, completed = false;
         utterance.onstart = () => { if (current()) publish('playing', source); };
         utterance.onend = () => {
@@ -246,11 +235,7 @@ export function createPronunciation({ track, sentence, word, audioRange, getAudi
         const speak = () => {
           if (!current()) return;
           try {
-            // Re-read the current calibration/measurement at actual submission,
-            // including retries delayed until the preceding native cancel settles.
             preparePronunciationPlayback();
-            utterance.volume = prefs.volumeBalance
-              ? (track.pronunciationLoudness?.volume() ?? 1) * settings.ttsCalibration : 1;
             timeout = setTimeout(() => finish('语音合成未响应，请重试或更换声音'), 20000);
             submitted = true;
             synth.speak(utterance);

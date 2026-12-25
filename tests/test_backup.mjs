@@ -5,6 +5,7 @@ import { BACKUP_FORMAT, BACKUP_VERSION, BACKUP_STORES, GLOBAL_KEYS,
 import { STORES, snapshot, writeBatch, put, get, del } from '../web/js/store.js';
 import { matchFiles, missingFiles, removeTrack, saveAnalysis, transcriptBlob } from '../web/js/library.js';
 import { plainTrack } from '../web/js/subtitles.js';
+import { readTrackCfg } from '../web/js/trackcfg.js';
 
 const empty = () => Object.fromEntries(BACKUP_STORES.map((name) => [name, []]));
 const row = (key, value, track = key.split('|')[0]) => ({ key, value, track, at: 1234 });
@@ -177,9 +178,9 @@ test('language system sizes and legacy media overrides survive backups and rejec
 
 test('language fonts and audio font/pronunciation settings survive backups and audio ID remapping', async () => {
   const backup = fixture();
-  const language = { fonts: { ja: { textSize: 32 }, en: { readSize: 18.5 } }, ttsCalibration: .35 };
+  const language = { fonts: { ja: { textSize: 32 }, en: { readSize: 18.5 } }, pronunciation: { voices: { en: 'us' } } };
   const audio = { read: 0, lang: 'zh-CN', fonts: { textSize: 40, trSize: 24 },
-    pronunciation: { source: 'standard', autoPlay: true, volumeBalance: false, onlineVoices: true, voices: { en: 'uk' } } };
+    pronunciation: { source: 'standard', autoPlay: true, onlineVoices: true, voices: { en: 'uk' } } };
   backup.localStorage[GLOBAL_KEYS[1]] = JSON.stringify(language);
   backup.localStorage['linguatrack.track.lesson'] = JSON.stringify(audio);
   await seed(backup);
@@ -190,7 +191,7 @@ test('language fonts and audio font/pronunciation settings survive backups and a
   applyLocalData(plan.changes);
   assert.deepEqual(JSON.parse(localStorage.getItem('linguatrack.track.' + copyId)), audio);
   assert.deepEqual(JSON.parse(localStorage.getItem(GLOBAL_KEYS[1])).fonts, language.fonts);
-  assert.equal(JSON.parse(localStorage.getItem(GLOBAL_KEYS[1])).ttsCalibration, .35);
+  assert.deepEqual(JSON.parse(localStorage.getItem(GLOBAL_KEYS[1])).pronunciation, language.pronunciation);
 
   for (const invalid of [null, [], 'large', { textSize: -1 }, { readSize: '24px' }]) {
     backup.localStorage[GLOBAL_KEYS[1]] = JSON.stringify({ fonts: { ja: invalid } });
@@ -200,6 +201,21 @@ test('language fonts and audio font/pronunciation settings survive backups and a
     assert.throws(() => parseBackup(JSON.stringify(backup)), /字号/);
     backup.localStorage['linguatrack.track.lesson'] = JSON.stringify(audio);
   }
+});
+
+test('restoring an older backup keeps the selected voice without reactivating audio preferences', () => {
+  const backup = fixture();
+  backup.localStorage[GLOBAL_KEYS[1]] = JSON.stringify({ ttsCalibration: .1, track: 'lesson' });
+  backup.localStorage['linguatrack.track.lesson'] = JSON.stringify({
+    pronunciation: { source: 'standard', volumeBalance: true, voices: { en: 'uk' } },
+  });
+  const plan = prepareImport(parseBackup(JSON.stringify(backup)), fixture().stores, {});
+  applyLocalData(plan.changes);
+  const id = JSON.parse(localStorage.getItem(GLOBAL_KEYS[1])).track;
+  assert.equal(id, 'lesson-2');
+  assert.deepEqual(readTrackCfg(id, 'en').pronunciation, {
+    source: 'standard', voices: { en: 'uk' }, autoPlay: false, onlineVoices: false,
+  });
 });
 
 test('conflicting IDs copy all dependent data, including legacy rows without a track index', async () => {

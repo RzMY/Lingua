@@ -45,18 +45,18 @@ const { chromium, webkit } = require(process.argv[2] || 'playwright');
       await page.unroute('https://**/*');
       await page.route('https://**/*', (route) => { errors.push('unexpected inference network: ' + route.request().url()); return route.abort(); });
       await page.getByRole('radio', { name: /Lessac.*已下载语音包/ }).click();
-      // Test the production worker directly and measure actual generated speech after playback normalization.
+      // Test the production worker and the samples sent to Web Audio.
       const result = await page.evaluate(async () => {
         const packs = await import('/js/voice-packs.js'), pcm = await import('/js/speech-pcm.js');
-        const { AudioLoudness } = await import('/js/audio-loudness.js');
         const output = await packs.synthesizeVoicePack('pack:en_US-lessac-medium', 'Hello! It is a lovely day.', 'en');
-        const normalized = pcm.normalizedSpeechPCM(output.samples, output.sampleRate, -24);
-        const meter = new AudioLoudness(output.sampleRate, 1); meter.add([normalized]);
-        return { rate: output.sampleRate, seconds: output.samples.length / output.sampleRate, lufs: meter.value(),
+        const samples = pcm.playbackSamples(output.samples, output.sampleRate);
+        let peak = 0;
+        for (const value of samples) peak = Math.max(peak, Math.abs(value));
+        return { rate: output.sampleRate, seconds: samples.length / output.sampleRate, peak,
           key: (await import('/js/settings.js')).settings.pronunciation.voices.en };
       });
       assert.equal(result.rate, 22050); assert.ok(result.seconds > 1 && result.seconds < 10);
-      assert.ok(Math.abs(result.lufs + 24) < .01); assert.equal(result.key, 'pack:en_US-lessac-medium');
+      assert.ok(result.peak > 0 && result.peak <= 1); assert.equal(result.key, 'pack:en_US-lessac-medium');
       for (const width of [320, 390]) for (const theme of ['light', 'dark']) {
         await page.setViewportSize({ width, height: 844 });
         await page.evaluate(async (theme) => (await import('/js/settings.js')).setSetting('theme', theme), theme);

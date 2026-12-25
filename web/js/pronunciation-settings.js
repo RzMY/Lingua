@@ -1,14 +1,13 @@
 import { el, icon } from './util.js';
 import { group, sectionTitle, segRow, switchRow, navRow, buttonBar, button } from './rows.js';
 import { openSheet } from './sheet.js';
-import { settings, setPronunciation, setSetting } from './settings.js';
+import { settings, setPronunciation } from './settings.js';
 import { trackCfg, setTrackPronunciation } from './trackcfg.js';
-import { normalizePronunciation, speechLanguage, TTS_CALIBRATION_DEFAULT } from './pronunciation-config.js';
+import { normalizePronunciation, speechLanguage } from './pronunciation-config.js';
 import { languageVoices, speechVoices, availableSpeechVoices, supportsSystemSpeech, speechVoiceKey, storedVoiceURI, createPronunciation } from './pronunciation.js';
 import { refreshVoicePacks, supportsVoicePacks, installedVoicePack, downloadVoicePack, removeVoicePack, hasSupertonicModels } from './voice-packs.js';
 import { packsForLanguage, packId, findVoicePack, voiceModelCard } from './voice-pack-catalog.js';
 import { sourceLangs } from './langs.js';
-import { openPronunciationCalibration } from './pronunciation-calibration.js';
 
 function voiceName(voice) {
   return voice.name.replace(/^Microsoft\s+/i, '').replace(/\s*(?:Online \(Natural\)|Desktop)\s*/gi, ' ').trim();
@@ -42,15 +41,9 @@ export function openPronunciationSheet({ track, onBack } = {}) {
     (value) => set({ source: value }), [['audio', '音频'], ['standard', '标准']]);
   const auto = switchRow('打开词卡自动发音', '', () => get().autoPlay,
     (value) => set({ autoPlay: value }));
-  const balance = switchRow('音量均衡', '', () => get().volumeBalance,
-    (value) => set({ volumeBalance: value }));
   const online = switchRow('在线音色', '', () => get().onlineVoices,
     (value) => { set({ onlineVoices: value }); refresh(); });
-  const calibration = !track ? navRow('音量校准', '', {
-    value: Math.round(settings.ttsCalibration * 100) + '%',
-    onPick: () => openPronunciationCalibration({ onBack: back }),
-  }) : null;
-  body.append(group(source, auto, balance, online, calibration), sectionTitle('标准音色'));
+  body.append(group(source, auto, online), sectionTitle('标准音色'));
   const languages = [...sourceLangs()];
   if (track && !languages.some((lang) => lang.code === track.lang)) {
     languages.push({ code: track.lang, name: track.langName || track.lang });
@@ -73,12 +66,8 @@ export function openPronunciationSheet({ track, onBack } = {}) {
     }
   };
   body.append(group(...rows.map(({ row }) => row)), buttonBar(button(track ? '恢复全局设置' : '恢复默认', { onPick: () => {
-    if (!track) {
-      setSetting('ttsCalibration', TTS_CALIBRATION_DEFAULT);
-      calibration.setValue(Math.round(settings.ttsCalibration * 100) + '%');
-    }
     set(normalizePronunciation(track ? settings.pronunciation : undefined));
-    source.refresh(); auto.refresh(); balance.refresh(); online.refresh(); refresh();
+    source.refresh(); auto.refresh(); online.refresh(); refresh();
   } })));
   openSheet(track ? '发音设置 · 当前音频' : '发音设置', body, { onBack,
     onClose: () => {

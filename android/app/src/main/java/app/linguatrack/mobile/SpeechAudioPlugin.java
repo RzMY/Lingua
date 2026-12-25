@@ -13,7 +13,7 @@ import java.io.*;
 import java.util.*;
 import java.util.concurrent.*;
 
-/** System TTS is synthesized silently, measured, then played through the media stream. */
+/** System TTS is synthesized silently, then played through the media stream. */
 @CapacitorPlugin(name = "SpeechAudio")
 public class SpeechAudioPlugin extends Plugin {
     private final Handler main = new Handler(Looper.getMainLooper());
@@ -29,11 +29,11 @@ public class SpeechAudioPlugin extends Plugin {
     private final AudioAttributes attributes = new AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA)
         .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build();
     private static final class Job {
-        final String id; final PluginCall call; final File file; final double gain; final Double target;
+        final String id; final PluginCall call; final File file; final double gain;
         final ByteArrayOutputStream bytes = new ByteArrayOutputStream();
         int rate, channels, encoding; boolean rendering;
-        Job(String id, PluginCall call, File file, double gain, Double target) {
-            this.id = id; this.call = call; this.file = file; this.gain = gain; this.target = target;
+        Job(String id, PluginCall call, File file, double gain) {
+            this.id = id; this.call = call; this.file = file; this.gain = gain;
         }
     }
     private final Runnable timeout = () -> finish("原生发音超时，请重试", "SPEECH_TIMEOUT");
@@ -113,23 +113,21 @@ public class SpeechAudioPlugin extends Plugin {
                 }
             }
         }
-        JSObject result = new JSObject(); result.put("pcmVolume", true); result.put("loudnessNormalization", true); result.put("externalPCM", true);
+        JSObject result = new JSObject(); result.put("pcmVolume", true); result.put("externalPCM", true);
         result.put("voices", voices); call.resolve(result);
     }
     /** Downloaded voices bypass TextToSpeech and share its media output/focus lifecycle. */
     @PluginMethod public void playPCM(PluginCall call) {
         main.post(() -> {
             String id = call.getString("id", ""), encoded = call.getString("pcm", "");
-            Integer rate = call.getInt("sampleRate"); Double target = call.getDouble("targetLufs");
+            Integer rate = call.getInt("sampleRate");
             if (!id.matches("[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}") || rate == null || rate < 8000 || rate > 192000
-                || encoded.isEmpty() || encoded.length() > (long) rate * 30 * 4 * 4 / 3 + 4
-                || (target != null && (!Double.isFinite(target) || target < -100 || target > 0))) {
+                || encoded.isEmpty() || encoded.length() > (long) rate * 30 * 4 * 4 / 3 + 4) {
                 call.reject("合成音频参数无效", "SPEECH_INVALID"); return;
             }
             if (destroyed) { call.reject("发音已停止", "SPEECH_CANCELLED"); return; }
             finish("发音已替换", "SPEECH_CANCELLED");
-            Job current = new Job(id, call, null, call.getBoolean("muted", false) ? 0 : 1,
-                call.getBoolean("muted", false) ? null : target);
+            Job current = new Job(id, call, null, call.getBoolean("muted", false) ? 0 : 1);
             current.rate = rate; current.channels = 1; current.rendering = true; job = current;
             main.postDelayed(timeout, 45000);
             worker.execute(() -> {
@@ -138,7 +136,7 @@ public class SpeechAudioPlugin extends Plugin {
                     if (raw.length == 0 || raw.length % 4 != 0 || raw.length > rate * 30 * 4) throw new IllegalArgumentException("合成音频格式无效");
                     java.nio.FloatBuffer buffer = java.nio.ByteBuffer.wrap(raw).order(java.nio.ByteOrder.LITTLE_ENDIAN).asFloatBuffer();
                     float[] samples = new float[buffer.remaining()]; buffer.get(samples);
-                    short[] pcm = SpeechPCM.render(samples, rate, 1, current.gain, current.target);
+                    short[] pcm = SpeechPCM.render(samples, rate, 1, current.gain);
                     main.post(() -> { if (job == current) play(current, pcm); });
                 } catch (Exception error) { main.post(() -> { if (job == current) finish(error.getMessage(), "SPEECH_FORMAT"); }); }
             });
@@ -146,11 +144,10 @@ public class SpeechAudioPlugin extends Plugin {
     }
     @PluginMethod public void speak(PluginCall call) {
         main.post(() -> {
-            String id = call.getString("id", ""), text = call.getString("text", ""); Double volume = call.getDouble("volume"), target = call.getDouble("targetLufs");
+            String id = call.getString("id", ""), text = call.getString("text", ""); Double volume = call.getDouble("volume");
             if (!id.matches("[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}") || text.trim().isEmpty()
                 || text.length() > 2000 || text.length() > TextToSpeech.getMaxSpeechInputLength() || volume == null
-                || !Double.isFinite(volume) || volume < 0 || volume > 1
-                || (target != null && (!Double.isFinite(target) || target < -100 || target > 0))) {
+                || !Double.isFinite(volume) || volume < 0 || volume > 1) {
                 call.reject("发音参数无效", "SPEECH_INVALID"); return;
             }
             if (destroyed || !available) { call.reject("系统语音引擎不可用，请安装或启用语音包后重新打开应用", "SPEECH_VOICE"); return; }
@@ -170,7 +167,7 @@ public class SpeechAudioPlugin extends Plugin {
                 tts.setSpeechRate(1); tts.setPitch(1);
                 File file = File.createTempFile("lingua-speech-", ".wav", getContext().getCacheDir());
                 boolean muted = call.getBoolean("muted", false);
-                job = new Job(id, call, file, muted ? 0 : volume, muted ? null : target);
+                job = new Job(id, call, file, muted ? 0 : volume);
                 main.postDelayed(timeout, 45000);
                 Bundle params = new Bundle(); params.putFloat(TextToSpeech.Engine.KEY_PARAM_VOLUME, 1);
                 // synthesizeToFile has no audible output; onAudioAvailable supplies its raw PCM.
@@ -186,7 +183,7 @@ public class SpeechAudioPlugin extends Plugin {
         worker.execute(() -> {
             try {
                 float[] decoded = SpeechPCM.decode(raw, current.encoding, current.rate, current.channels);
-                short[] pcm = SpeechPCM.render(decoded, current.rate, current.channels, current.gain, current.target);
+                short[] pcm = SpeechPCM.render(decoded, current.rate, current.channels, current.gain);
                 main.post(() -> { if (job == current) play(current, pcm); });
             } catch (Exception error) { main.post(() -> { if (job == current) finish(error.getMessage(), "SPEECH_FORMAT"); }); }
         });

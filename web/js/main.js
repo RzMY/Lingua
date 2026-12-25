@@ -49,7 +49,6 @@ import { chatOpen, closeChat, openChat } from './chat.js';
 import { actionRow, button, buttonBar, group, segRow, switchRow } from './rows.js';
 import { prepareSubtitleEdit, saveSubtitleEdit, sentenceAnalyzed, subtitleEditDefaults } from './subtitle-edit.js';
 import { openSubtitleEditor } from './subtitle-edit-ui.js';
-import { createPronunciationLoudness } from './pronunciation-loudness.js';
 import { getFavorite, favoritePosition } from './favorites.js';
 
 const FOLLOW_ALIGN = 0.30;
@@ -88,7 +87,6 @@ let translator = null, sweepTimer = 0;
 let record = null;                 // 当前音频的库记录 (library.js)
 let objUrl = '';                   // 当前 <audio> 用的 blob URL, 换曲要 revoke
 let pronunciationBlob = null;      // 原生播放同一份 Blob, 保持点词播放处于用户手势内
-let pronunciationLoudness = null;
 let videoReady = false;
 let videoPlayer = null;
 let audioPip = null;
@@ -361,14 +359,7 @@ function showSetup(onBack = null) {
 async function attachAudio(id) {
   dom.btnPlay.disabled = true;
   pronunciationBlob = null;
-  pronunciationLoudness?.dispose();
-  pronunciationLoudness = null;
-  if (track) track.pronunciationLoudness = null;
   const blob = await audioBlob(id);
-  if (blob) {
-    pronunciationLoudness = createPronunciationLoudness(blob, audio);
-    if (track) track.pronunciationLoudness = pronunciationLoudness;
-  }
   if (audio.nativeAudio) {
     showState('正在加载…');
     if (blob) {
@@ -529,7 +520,6 @@ async function openTrack() {
 function apply(next) {
   player?.overlays.reset();
   track = next;
-  track.pronunciationLoudness = pronunciationLoudness;
   document.documentElement.dataset.subtitleMode = next.raw.subtitleMode || 'analyzed';
   const title = (record && record.title) || next.title;
   next.title = title;

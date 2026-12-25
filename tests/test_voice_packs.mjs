@@ -3,29 +3,22 @@ import { test } from 'node:test';
 import { createHash } from 'node:crypto';
 import { createFakeIndexedDB } from './idb_fake.mjs';
 import { VOICE_PACKS, VOICE_REVISION, VOICE_RUNTIME_KEY, SUPERTONIC_GROUP, SUPERTONIC_REVISION, packKey } from '../web/js/voice-pack-catalog.js';
-import { normalizedSpeechPCM } from '../web/js/speech-pcm.js';
-import { AudioLoudness } from '../web/js/audio-loudness.js';
+import { playbackSamples } from '../web/js/speech-pcm.js';
 
 const fake = createFakeIndexedDB();
 globalThis.indexedDB = fake;
 const store = await import('../web/js/store.js');
 const packs = await import('../web/js/voice-packs.js');
-const tone = (amplitude) => Float32Array.from({ length: 16000 }, (_, i) => amplitude * Math.sin(2 * Math.PI * 1000 * i / 16000));
-const loudness = (pcm) => { const meter = new AudioLoudness(16000, 1); meter.add([pcm]); return meter.value(); };
 
-test('package PCM matches actual loudness rather than applying the Web Speech 50% attenuation', () => {
-  for (const amplitude of [.03, .08, .2]) {
-    const original = tone(amplitude), rendered = normalizedSpeechPCM(original, 16000, -24);
-    assert.ok(Math.abs(loudness(rendered) - (-24)) < .001);
-    assert.deepEqual(normalizedSpeechPCM(original, 16000), original, 'disabled balance is unity');
-    assert.equal(original[4], tone(amplitude)[4], 'input is not changed');
-  }
-  assert.ok(normalizedSpeechPCM(tone(.8), 16000, 0).every((n) => Math.abs(n) <= 10 ** (-1 / 20) + 1e-7));
-  assert.ok(normalizedSpeechPCM(tone(.001), 16000, -10).every((n) => Math.abs(n) <= .00400001));
-  assert.ok(normalizedSpeechPCM(tone(.2), 16000, -Infinity).every((n) => n === 0));
-  assert.ok(normalizedSpeechPCM(new Float32Array(400), 16000, -20).every((n) => n === 0));
-  assert.throws(() => normalizedSpeechPCM(Float32Array.of(NaN), 16000), /采样/);
-  assert.throws(() => normalizedSpeechPCM(new Float32Array(480001), 16000), /30 秒/);
+test('package playback preserves voice levels and only clips out-of-range samples', () => {
+  const original = Float32Array.of(.001, -.25, 0, .85);
+  assert.equal(playbackSamples(original, 16000), original);
+  const clipped = Float32Array.of(-2, -.5, .25, 1.5);
+  assert.deepEqual(playbackSamples(clipped, 16000), Float32Array.of(-1, -.5, .25, 1));
+  assert.equal(clipped[0], -2, 'the cache retains the original samples');
+  assert.throws(() => playbackSamples(Float32Array.of(NaN), 16000), /采样/);
+  assert.throws(() => playbackSamples(new Float32Array(480001), 16000), /30 秒/);
+  assert.throws(() => playbackSamples(original, NaN), /格式/);
 });
 
 test('stream downloads validate HTTP, exact bytes and SHA-256 and propagate cancellation', async () => {

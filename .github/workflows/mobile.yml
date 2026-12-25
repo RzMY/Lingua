@@ -136,11 +136,11 @@ jobs:
           xcode-version: '26.0'
       - run: npm ci
       - run: npm run mobile:sync
-      - name: Verify native speech loudness and PCM gain
+      - name: Verify native speech PCM encoding
         # This test uses the production PCM encoder and verifies encoded sample amplitudes.
         run: |
           swiftc ios/App/App/SpeechPCM.swift tests/ios/SpeechPCMTests.swift -o "$RUNNER_TEMP/speech-pcm-tests"
-          "$RUNNER_TEMP/speech-pcm-tests" web/assets/pronunciation-calibration.wav
+          "$RUNNER_TEMP/speech-pcm-tests"
       - name: Verify native development snapshots
         # Compile and run the production snapshot store independently of UIKit.
         run: |

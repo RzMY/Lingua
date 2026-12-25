@@ -2,7 +2,7 @@ import AVFoundation
 import Capacitor
 import UIKit
 
-/// iOS system voices rendered to PCM, then matched to measured media loudness.
+/// System voices and downloaded speech share the same PCM playback session.
 @objc(SpeechAudioPlugin)
 final class SpeechAudioPlugin: CAPPlugin, CAPBridgedPlugin, AVAudioPlayerDelegate {
     let identifier = "SpeechAudioPlugin"
@@ -20,7 +20,6 @@ final class SpeechAudioPlugin: CAPPlugin, CAPBridgedPlugin, AVAudioPlayerDelegat
     private var samples = [Float]()
     private var rate: Double = 0, channels = 0
     private var gain: Double = 1
-    private var targetLufs: Double?
     private var watchdog: DispatchWorkItem?
     private var observers = [NSObjectProtocol]()
 
@@ -60,11 +59,11 @@ final class SpeechAudioPlugin: CAPPlugin, CAPBridgedPlugin, AVAudioPlayerDelegat
                 ["voiceURI": voice.identifier, "name": voice.name, "lang": voice.language,
                  "localService": true, "default": voice.language == AVSpeechSynthesisVoice.currentLanguageCode()] as [String: Any]
             }
-            call.resolve(["pcmVolume": true, "loudnessNormalization": true, "externalPCM": true, "voices": voices])
+            call.resolve(["pcmVolume": true, "externalPCM": true, "voices": voices])
         }
     }
 
-    /// External Piper Float32 PCM uses the same AVAudioPlayer/session and target as system voices.
+    /// Play external Float32 PCM through the system voice playback session.
     @objc func playPCM(_ call: CAPPluginCall) {
         DispatchQueue.main.async {
             guard let id = call.getString("id"), UUID(uuidString: id) != nil,
@@ -75,10 +74,6 @@ final class SpeechAudioPlugin: CAPPlugin, CAPBridgedPlugin, AVAudioPlayerDelegat
                   bytes.count % 4 == 0, bytes.count <= rate * 30 * 4 else {
                 call.reject("合成音频参数无效", "SPEECH_INVALID"); return
             }
-            let target = call.getDouble("targetLufs")
-            guard target == nil || (target!.isFinite && target! >= -100 && target! <= 0) else {
-                call.reject("目标响度无效", "SPEECH_INVALID"); return
-            }
             var samples = [Float](); samples.reserveCapacity(bytes.count / 4)
             for at in stride(from: 0, to: bytes.count, by: 4) {
                 let bits = UInt32(bytes[at]) | UInt32(bytes[at + 1]) << 8 | UInt32(bytes[at + 2]) << 16 | UInt32(bytes[at + 3]) << 24
@@ -88,8 +83,7 @@ final class SpeechAudioPlugin: CAPPlugin, CAPBridgedPlugin, AVAudioPlayerDelegat
             }
             self.finish(error: "发音已替换", code: "SPEECH_CANCELLED")
             self.job = id; self.pending = call; self.rate = Double(rate); self.channels = 1; self.samples = samples
-            let muted = call.getBool("muted") == true
-            self.gain = muted ? 0 : 1; self.targetLufs = muted ? nil : target
+            self.gain = call.getBool("muted") == true ? 0 : 1
             let watchdog = DispatchWorkItem { [weak self] in
                 guard let self = self, self.job == id else { return }
                 self.finish(error: "原生发音超时，请重试", code: "SPEECH_TIMEOUT")
@@ -108,14 +102,8 @@ final class SpeechAudioPlugin: CAPPlugin, CAPBridgedPlugin, AVAudioPlayerDelegat
                   volume.isFinite, volume >= 0, volume <= 1 else {
                 call.reject("发音参数无效", "SPEECH_INVALID"); return
             }
-            let target = call.getDouble("targetLufs")
-            guard target == nil || (target!.isFinite && target! >= -100 && target! <= 0) else {
-                call.reject("目标响度无效", "SPEECH_INVALID"); return
-            }
             self.finish(error: "发音已替换", code: "SPEECH_CANCELLED")
-            self.job = id; self.pending = call; self.gain = volume
-            self.targetLufs = target
-            if call.getBool("muted") == true { self.gain = 0; self.targetLufs = nil }
+            self.job = id; self.pending = call; self.gain = call.getBool("muted") == true ? 0 : volume
             let utterance = AVSpeechUtterance(string: text)
             let lang = call.getString("lang") ?? "en-US"
             let voiceID = call.getString("voiceURI") ?? ""
@@ -188,7 +176,7 @@ final class SpeechAudioPlugin: CAPPlugin, CAPBridgedPlugin, AVAudioPlayerDelegat
     private func playRendered(id: String) {
         guard job == id, player == nil else { return }
         do {
-            let wav = try SpeechPCM.wav(samples, sampleRate: rate, channels: channels, gain: gain, targetLufs: targetLufs)
+            let wav = try SpeechPCM.wav(samples, sampleRate: rate, channels: channels, gain: gain)
             samples.removeAll(keepingCapacity: false)
             let output = try AVAudioPlayer(data: wav)
             output.delegate = self; output.volume = 1
@@ -226,7 +214,7 @@ final class SpeechAudioPlugin: CAPPlugin, CAPBridgedPlugin, AVAudioPlayerDelegat
         player?.delegate = nil; player?.stop(); player = nil
         synth?.stopSpeaking(at: .immediate)
         samples.removeAll(keepingCapacity: false); rate = 0; channels = 0
-        targetLufs = nil; gain = 1
+        gain = 1
         if let error = error { call?.reject(error, code) } else { call?.resolve() }
         // Do not deactivate the shared session: the main lesson may immediately resume.
     }

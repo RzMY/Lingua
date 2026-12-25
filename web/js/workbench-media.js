@@ -205,7 +205,7 @@ function segmentDecodeError(message) {
   return Object.assign(new Error(message), { code: 'SEGMENT_DECODE' });
 }
 
-/** Shared bounded decode windows for ASR and background loudness measurement. */
+/** Bounded decode windows for ASR conversion. */
 export async function audioDecodePlan(file, { signal, onStage = () => {} } = {}) {
   const head = new Uint8Array(await file.slice(0, 12).arrayBuffer());
   let plan;

@@ -19,7 +19,6 @@ const changed = () => globalThis.window?.dispatchEvent(new Event('voice-packs-ch
 let installed = new Set();
 let sharedInstalled = false;
 export const hasSupertonicModels = () => sharedInstalled;
-// Cache unbalanced PCM, so each replay still reads live calibration/lesson gain.
 const pcmCache = new Map();
 let pcmBytes = 0;
 const forgetPCM = (id) => {

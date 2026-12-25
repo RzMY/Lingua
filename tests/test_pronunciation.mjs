@@ -119,7 +119,7 @@ async function packageHarness(t, native = false) {
     } };
 }
 
-test('package speech resumes Web Audio in the click, uses actual PCM target and never calls system TTS', async (t) => {
+test('package speech resumes Web Audio in the click, preserves PCM samples and never calls system TTS', async (t) => {
   const h = await packageHarness(t);
   const playing = h.session.play('standard', h.prefs);
   assert.equal(h.contexts[0].resumed, true, 'resume must precede model IO');
@@ -129,10 +129,10 @@ test('package speech resumes Web Audio in the click, uses actual PCM target and 
   assert.equal(h.cancels, 0); assert.equal(h.media.length, 0);
   h.contexts[0].node.onended();
   assert.equal(h.contexts[0].closed, true); assert.equal(h.session.active, '');
-  h.api.setSetting('ttsCalibration', .1);
+  assert.ok(Math.abs(h.contexts[0].samples[4] - .1) < 1e-6);
   await h.session.play('standard', h.prefs);
   assert.equal(h.workers.length, 1, 'completed PCM is reused, synthesis is not repeated');
-  assert.ok(h.contexts[1].samples.every((n, i) => Math.abs(n - h.contexts[0].samples[i] * .2) < .000001), 'cached raw PCM uses live calibration');
+  assert.deepEqual(h.contexts[1].samples, h.contexts[0].samples);
 });
 
 test('package cancellation kills inference, ignores late PCM and switching to system speech keeps that request alive', async (t) => {
@@ -153,7 +153,7 @@ test('native package PCM uses its own capability and cancel id, without Web Audi
   const playing = h.session.play('standard', h.prefs); await flush(); h.render(); await flush();
   const call = h.calls[0];
   assert.equal(call.sampleRate, 16000); assert.ok(call.pcm.length > 0);
-  assert.equal(call.targetLufs, -18.13189);
+  assert.deepEqual(Object.keys(call).sort(), ['id', 'pcm', 'sampleRate']);
   assert.equal(h.contexts.length, 0); assert.equal(h.utterances.length, 0);
   h.w.dispatchEvent(new h.w.CustomEvent('native-speech-state', { detail: { id: call.id, state: 'playing' } }));
   assert.equal(h.events.at(-1).state, 'playing');
@@ -173,7 +173,7 @@ test('downloaded and missing pack choices survive settings refresh without switc
   assert.match(h.w.document.querySelector('.sheet-body').textContent, /已删除/);
 });
 
-test('online voices default off and hide installed packs, download controls and calibration explanations', async (t) => {
+test('online voices default off and hide installed packs and download controls', async (t) => {
   const h = await packageHarness(t);
   const body = () => h.w.document.querySelector('.sheet-body');
   const toggle = () => h.w.document.querySelector('[aria-label="在线音色"]');
@@ -190,9 +190,7 @@ test('online voices default off and hide installed packs, download controls and 
   assert.equal(h.utterances.at(-1).voice.voiceURI, 'us');
   assert.equal(h.contexts.length, 0); assert.equal(h.workers.length, 0);
   h.api.closeSheet();
-  [...body().querySelectorAll('button')].find((b) => b.textContent.includes('音量校准')).click();
-  assert.doesNotMatch(body().textContent, /语音包|模型|媒体音频通道/);
-  h.api.closeSheet(); toggle().click(); h.api.initSettings();
+  toggle().click(); h.api.initSettings();
   assert.equal(h.api.settings.pronunciation.onlineVoices, true);
   assert.match(body().querySelector('[data-voice-language=en]').textContent, /Lessac/);
   h.w.document.querySelector('[data-voice-language=en]').click(); await flush();
@@ -268,9 +266,6 @@ test('preferences bound corrupt input and match saved voices only within the sou
   assert.equal(prefs.onlineVoices, false, 'older settings do not opt into online voices');
   for (const value of [true, 1]) assert.equal(normalizePronunciation({ onlineVoices: value }).onlineVoices, true);
   for (const value of [false, 0, null, 'true', 'false', {}, []]) assert.equal(normalizePronunciation({ onlineVoices: value }).onlineVoices, false);
-  assert.equal(prefs.volumeBalance, true, 'older and corrupt settings default to enabled');
-  for (const value of [false, 0]) assert.equal(normalizePronunciation({ volumeBalance: value }).volumeBalance, false);
-  for (const value of [true, 1, null, 'false', {}]) assert.equal(normalizePronunciation({ volumeBalance: value }).volumeBalance, true);
   for (const key of ['before', 'after', 'volume', 'pitch', 'speechRate', 'audioRate']) assert.equal(key in prefs, false);
   assert.deepEqual(prefs.voices, { 'en-us': 'us' });
   const voices = [{ lang: 'en-US', voiceURI: 'us' }, { lang: 'en-GB', voiceURI: 'uk' }, { lang: 'ja', voiceURI: 'ja' }];
@@ -326,7 +321,7 @@ test('stopping before metadata or switching sources cancels all late playback', 
   const utterance = h.utterances[0];
   assert.equal(utterance.text, 'Hello', 'speak the surface word, never its IPA');
   assert.equal(utterance.lang, 'en-GB'); assert.equal(utterance.voice.voiceURI, 'uk');
-  assert.equal(utterance.rate, 1); assert.equal(utterance.pitch, 1); assert.equal(utterance.volume, .5);
+  assert.equal(utterance.rate, 1); assert.equal(utterance.pitch, 1); assert.equal(utterance.volume, 1);
   const lateStart = utterance.onstart;
   h.session.stop(); lateStart();
   assert.equal(h.events.at(-1).state, 'idle'); assert.equal(h.cancels, 1); assert.equal(h.timers.size, 0);
@@ -496,121 +491,18 @@ test('late load pause and pre-seek clock events cannot stop a clip before positi
   await playing;
 });
 
-test('balanced speech reads the current cached level synchronously and bypasses it when disabled', async (t) => {
+test('global and per-track pronunciation settings keep voice previews at their original level', (t) => {
   const h = harness(t);
-  let volume = .24;
-  const session = h.api.createPronunciation({ track: { ...track, pronunciationLoudness: { volume: () => volume } }, word });
-  t.after(() => session.dispose());
-  const pending = session.play('standard');
-  assert.equal(h.utterances.at(-1).volume, .12, 'calibrated speech remains in the user gesture');
-  await pending;
-  volume = 0;
-  await session.play('standard');
-  assert.equal(h.utterances.at(-1).volume, 0);
-  await session.play('standard', { volumeBalance: false });
-  assert.equal(h.utterances.at(-1).volume, 1);
+  for (const options of [{}, { track }]) {
+    h.api.openPronunciationSheet(options);
+    assert.doesNotMatch(h.w.document.querySelector('.sheet-body').textContent, /音量均衡|音量校准/);
+    h.w.document.querySelector('[data-voice-language="en"]').click();
+    h.w.document.querySelector('.voice-listen').click();
+    assert.equal(h.utterances.at(-1).volume, 1);
+    h.api.closeSheet();
+    h.api.closeSheet();
+  }
 });
-
-test('volume balance persists, resets to the global value and applies to voice previews', (t) => {
-  const h = harness(t);
-  const currentTrack = { ...track, pronunciationLoudness: { volume: () => .3 } };
-  h.api.openPronunciationSheet({ track: currentTrack });
-  const toggle = () => h.w.document.querySelector('[aria-label="音量均衡"]');
-  assert.equal(toggle().getAttribute('aria-pressed'), 'true');
-  toggle().click(); h.api.initTrackCfg(track.id, track.lang);
-  assert.equal(h.api.trackCfg.pronunciation.volumeBalance, false);
-  assert.equal(h.api.settings.pronunciation.volumeBalance, true);
-  h.w.document.querySelector('[data-voice-language="en"]').click();
-  h.w.document.querySelector('.voice-listen').click();
-  assert.equal(h.utterances.at(-1).volume, 1);
-  h.api.closeSheet();
-  [...h.w.document.querySelectorAll('button')].find((b) => b.textContent === '恢复全局设置').click();
-  assert.equal(toggle().getAttribute('aria-pressed'), 'true');
-  h.api.initTrackCfg(track.id, track.lang);
-  assert.equal(h.api.trackCfg.pronunciation.volumeBalance, true);
-  h.w.document.querySelector('[data-voice-language="en"]').click();
-  h.w.document.querySelector('.voice-listen').click();
-  assert.equal(h.utterances.at(-1).volume, .15);
-});
-
-test('global calibration compares exclusive sample/TTS playback, saves and cleans up on return', async (t) => {
-  const h = harness(t);
-  const find = (label) => h.w.document.querySelector(`[aria-label="${label}"]`);
-  h.api.openPronunciationSheet({ track });
-  assert.equal([...h.w.document.querySelectorAll('button')].some((b) => b.textContent.includes('音量校准')), false);
-  h.api.closeSheet();
-  h.api.setPronunciation({ voices: { en: 'uk' }, volumeBalance: false });
-  const prefs = JSON.stringify(h.api.trackCfg.pronunciation);
-  h.api.openPronunciationSheet();
-  [...h.w.document.querySelectorAll('button')].find((b) => b.textContent.includes('音量校准')).click();
-  assert.equal(h.w.document.getElementById('sheetTitle').textContent, '音量校准');
-  find('播放参考音频').click();
-  const reference = h.media.at(-1);
-  assert.match(reference.src, /assets\/pronunciation-calibration.wav$/);
-  assert.equal(reference.volume, 1); assert.equal(reference.paused, false);
-  h.fire(reference, 'loadedmetadata'); h.fire(reference, 'seeked');
-  assert.equal(reference.currentTime, 0);
-  find('试听标准发音').click();
-  assert.equal(reference.paused, true); assert.equal(reference.isConnected, false);
-  assert.equal(h.utterances.at(-1).text, 'Hello! It is a lovely day.');
-  assert.equal(h.utterances.at(-1).voice.voiceURI, 'uk');
-  assert.equal(h.utterances.at(-1).volume, .5, 'calibration previews work while balance defaults off');
-  find('减小标准发音音量').click();
-  assert.equal(h.api.settings.ttsCalibration, .45);
-  assert.equal(h.cancels, 1, 'editing stops old speech so replay uses the new gain');
-  h.api.initSettings();
-  find('试听标准发音').click();
-  assert.equal(h.utterances.at(-1).volume, .45);
-  find('播放参考音频').click();
-  assert.equal(h.cancels, 2);
-  assert.equal(h.media.at(-1).volume, 1, 'calibration never attenuates the fixed reference');
-  h.api.closeSheet();
-  assert.equal(h.media.at(-1).isConnected, false);
-  assert.equal(h.timers.size, 0);
-  assert.equal(h.w.document.getElementById('sheetTitle').textContent, '发音设置');
-  assert.equal(JSON.stringify(h.api.trackCfg.pronunciation), prefs);
-});
-
-test('global calibration affects existing audio immediately and local resets preserve it', async (t) => {
-  const h = harness(t);
-  const currentTrack = { ...track, pronunciationLoudness: { volume: () => .8 } };
-  const session = h.api.createPronunciation({ track: currentTrack, word });
-  t.after(() => session.dispose());
-  h.api.setTrackPronunciation({ voices: { en: 'uk' } });
-  h.api.setSetting('ttsCalibration', .25);
-  await session.play('standard', h.api.trackCfg.pronunciation);
-  assert.equal(h.utterances.at(-1).volume, .2);
-  h.api.openPronunciationSheet({ track: currentTrack });
-  [...h.w.document.querySelectorAll('button')].find((b) => b.textContent === '恢复全局设置').click();
-  assert.equal(h.api.settings.ttsCalibration, .25);
-  h.api.closeSheet(); h.api.openPronunciationSheet();
-  [...h.w.document.querySelectorAll('button')].find((b) => b.textContent === '恢复默认').click();
-  await session.play('standard', h.api.trackCfg.pronunciation);
-  assert.equal(h.utterances.at(-1).volume, .4);
-  assert.equal(h.api.settings.ttsCalibration, .5);
-});
-
-test('calibration reset, unsupported speech, blocked reference and page exit remain usable', async (t) => {
-  const h = harness(t, false);
-  h.api.setSetting('ttsCalibration', .8);
-  h.api.openPronunciationSheet();
-  [...h.w.document.querySelectorAll('button')].find((b) => b.textContent.includes('音量校准')).click();
-  const reference = h.w.document.querySelector('[aria-label="播放参考音频"]');
-  assert.equal(h.w.document.querySelector('[aria-label="试听标准发音"]').disabled, true);
-  assert.match(h.w.document.querySelector('[role="status"]').textContent, /不支持/);
-  [...h.w.document.querySelectorAll('button')].find((b) => b.textContent === '恢复默认').click();
-  assert.equal(h.api.settings.ttsCalibration, .5);
-  assert.equal(h.w.document.querySelector('input').value, '50');
-  const play = h.w.HTMLMediaElement.prototype.play;
-  h.w.HTMLMediaElement.prototype.play = () => Promise.reject(Object.assign(Error(), { name: 'NotAllowedError' }));
-  reference.click(); await flush();
-  assert.match(h.w.document.querySelector('[role="status"]').textContent, /再次点击/);
-  h.w.HTMLMediaElement.prototype.play = play;
-  reference.click(); h.fire(h.w, 'pagehide');
-  assert.equal(h.media.at(-1).isConnected, false);
-  assert.equal(h.timers.size, 0);
-});
-
 
 test('player preferences and word-card source stay with their audio across switching and reload', async (t) => {
   const h = harness(t);
@@ -650,7 +542,7 @@ test('player preferences and word-card source stay with their audio across switc
 
 test('track reset copies current global preferences, refreshes the UI and stays isolated after reload', (t) => {
   const h = harness(t);
-  h.api.setPronunciation({ source: 'standard', autoPlay: true, volumeBalance: false, voices: { en: 'uk' } });
+  h.api.setPronunciation({ source: 'standard', autoPlay: true, voices: { en: 'uk' } });
   h.api.initTrackCfg('other', 'en');
   h.api.setTrackPronunciation({ voices: { en: 'us' } });
   const otherBefore = h.w.localStorage.getItem('linguatrack.track.other');
@@ -668,14 +560,12 @@ test('track reset copies current global preferences, refreshes the UI and stays 
   h.api.setTrackPronunciation(normalizePronunciation({ voices: { en: 'us', fr: 'local-fr' } }));
   const globalVoices = { en: h.api.speechVoiceKey(h.voices[1]), ja: h.api.speechVoiceKey(h.voices[2]) };
   h.api.setPronunciation({ onlineVoices: true, voices: globalVoices });
-  h.api.setSetting('ttsCalibration', .25);
   const globalBefore = h.w.localStorage.getItem('linguatrack.settings.v1');
   [...h.w.document.querySelectorAll('button')].find((b) => b.textContent.startsWith('恢复')).click();
   assert.equal(JSON.stringify(h.api.trackCfg.pronunciation), JSON.stringify(h.api.settings.pronunciation));
   assert.notEqual(h.api.trackCfg.pronunciation.voices, h.api.settings.pronunciation.voices);
   assert.equal([...h.w.document.querySelectorAll('button')].find((b) => b.textContent === '标准').getAttribute('aria-pressed'), 'true');
   assert.equal(h.w.document.querySelector('[aria-label="打开词卡自动发音"]').getAttribute('aria-pressed'), 'true');
-  assert.equal(h.w.document.querySelector('[aria-label="音量均衡"]').getAttribute('aria-pressed'), 'false');
   assert.equal(h.w.document.querySelector('[aria-label="在线音色"]').getAttribute('aria-pressed'), 'true');
   assert.match(h.w.document.querySelector('[data-voice-language="en"]').textContent, /English UK/);
   h.api.closeSheet();
@@ -685,7 +575,6 @@ test('track reset copies current global preferences, refreshes the UI and stays 
   assert.equal(h.api.trackCfg.pos, 0);
   assert.equal(h.api.trackCfg.fonts.textSize, 32);
   assert.equal(h.api.trackCfg.video.captionSize, 28);
-  assert.equal(h.api.settings.ttsCalibration, .25);
   assert.equal(h.w.localStorage.getItem('linguatrack.settings.v1'), globalBefore);
   assert.equal(h.w.localStorage.getItem('linguatrack.track.other'), otherBefore);
 
@@ -711,18 +600,16 @@ function iosHarness(t, ipad = false) {
   return h;
 }
 
-test('iOS natural completion keeps calibrated volume for repeated speech without cancelling the finished engine', async (t) => {
+test('iOS natural completion allows repeated speech without cancelling the finished engine', async (t) => {
   const h = iosHarness(t);
-  h.api.setSetting('ttsCalibration', .3);
-  const currentTrack = { ...track, pronunciationLoudness: { volume: () => .4 } };
   for (let card = 0; card < 3; card++) {
-    const session = h.api.createPronunciation({ track: currentTrack, word });
+    const session = h.api.createPronunciation({ track, word });
     for (let replay = 0; replay < 3; replay++) {
       const count = h.utterances.length;
       void session.play('standard');
       assert.equal(h.utterances.length, count + 1, 'finished speech can restart in the tap');
       const utterance = h.utterances.at(-1);
-      assert.equal(utterance.volume, .12);
+      assert.equal(utterance.volume, 1);
       utterance.onstart(); utterance.onend();
       assert.equal(session.active, '');
       assert.equal(h.cancels, 0, 'end must not send an unnecessary native cancel');
@@ -744,10 +631,9 @@ test('iOS and iPadOS rapid replay wait for cancellation and only the latest requ
     assert.equal(h.cancels, 1, 'pending replays are discarded without cancelling the idle engine');
     lateStart(); lateEnd(); lateError({ error: 'interrupted' });
     assert.equal(h.session.active, 'standard');
-    h.api.setSetting('ttsCalibration', .2);
     h.settleCancel();
     assert.equal(h.utterances.length, 2);
-    assert.equal(h.utterances[1].volume, .2, 'the submitted replay uses the latest global calibration');
+    assert.equal(h.utterances[1].volume, 1);
     h.utterances[1].onend();
     assert.equal(h.cancels, 1);
     assert.equal(h.timers.size, 0);
@@ -768,7 +654,7 @@ test('iOS cancellation recovery crosses cards and pending speech cannot survive 
   assert.equal(h.utterances.length, 1);
   assert.equal(h.cancels, 1);
   assert.equal(h.timers.size, 0);
-  await next.play('standard', { volumeBalance: false });
+  await next.play('standard');
   assert.equal(h.utterances.at(-1).text, 'world');
   assert.equal(h.utterances.at(-1).volume, 1);
 });
@@ -818,50 +704,18 @@ function playbackSessionHarness(h) {
   return { changes, submissions, get type() { return type; } };
 }
 
-test('WebClip calibration keeps one playback category and gain across standard/reference alternation', async (t) => {
+test('WebClip keeps one playback category across word clips and standard speech', async (t) => {
   const h = iosHarness(t), route = playbackSessionHarness(h);
-  h.api.openPronunciationSheet();
-  [...h.w.document.querySelectorAll('button')].find((b) => b.textContent.includes('音量校准')).click();
-  const tap = (label) => h.w.document.querySelector(`[aria-label="${label}"]`).click();
-  for (const calibration of [.5, .1, .8]) {
-    h.api.setSetting('ttsCalibration', calibration);
-    for (const label of ['试听标准发音', '播放参考音频', '试听标准发音']) {
-      tap(label);
-      if (label === '试听标准发音') {
-        assert.equal(h.utterances.at(-1).volume, calibration);
-        h.utterances.at(-1).onend();
-      } else {
-        const audio = h.media.at(-1);
-        h.fire(audio, 'loadedmetadata'); h.fire(audio, 'seeked'); h.fire(audio, 'ended');
-        assert.equal(audio.isConnected, false);
-      }
-      assert.equal(route.type, 'playback', 'natural end must not reset the category to auto');
-    }
-  }
-  assert.deepEqual(route.changes, ['playback']);
-  assert.ok(route.submissions.every((call) => call.type === 'playback'));
-  assert.equal(h.cancels, 0); assert.equal(h.timers.size, 0);
-  h.api.closeSheet(); assert.equal(route.type, 'playback');
-});
-
-test('WebClip word clips do not change the next standard gain or the main media state', async (t) => {
-  const h = iosHarness(t), route = playbackSessionHarness(h);
-  const main = { volume: .6, muted: false, currentTime: 4, paused: true, playbackRate: 1.5 };
-  const before = { ...main };
-  const local = { ...track, pronunciationLoudness: { volume: () => .4 * main.volume } };
-  const session = h.api.createPronunciation({ track: local, sentence, word });
-  t.after(() => session.dispose());
-  h.api.setSetting('ttsCalibration', .25);
+  const session = h.session;
   for (let i = 0; i < 3; i++) {
     await session.play('standard');
-    assert.equal(h.utterances.at(-1).volume, .06); h.utterances.at(-1).onend();
+    assert.equal(h.utterances.at(-1).volume, 1); h.utterances.at(-1).onend();
     await session.play('audio');
     const audio = h.media.at(-1);
     h.fire(audio, 'loadedmetadata'); h.fire(audio, 'seeked'); h.fire(audio, 'ended');
     await session.play('standard');
-    assert.equal(h.utterances.at(-1).volume, .06); h.utterances.at(-1).onend();
+    assert.equal(h.utterances.at(-1).volume, 1); h.utterances.at(-1).onend();
   }
-  assert.deepEqual(main, before);
   assert.deepEqual(route.changes, ['playback']);
   assert.ok(route.submissions.every((call) => call.type === 'playback'));
 });
@@ -877,8 +731,8 @@ test('iOS source switches set playback before cancel recovery and obsolete taps 
   // Another output may change the category while cancellation is settling.
   // The delayed submission must prepare it again, not rely on the earlier tap.
   h.w.navigator.audioSession.type = 'ambient';
-  h.api.setSetting('ttsCalibration', .2); h.settleCancel();
-  assert.equal(h.utterances.length, 2); assert.equal(h.utterances.at(-1).volume, .2);
+  h.settleCancel();
+  assert.equal(h.utterances.length, 2); assert.equal(h.utterances.at(-1).volume, 1);
   assert.equal(route.type, 'playback');
   h.w.dispatchEvent(new h.w.Event('pagehide'));
   h.settleCancel();
@@ -886,7 +740,7 @@ test('iOS source switches set playback before cancel recovery and obsolete taps 
   assert.deepEqual(route.changes, ['playback', 'ambient', 'playback']);
 });
 
-test('absent, restricted or throwing AudioSession APIs do not block reference or speech playback', async (t) => {
+test('absent, restricted or throwing AudioSession APIs do not block clip or speech playback', async (t) => {
   for (const kind of ['absent', 'getter', 'setter', 'ignored']) {
     const h = iosHarness(t);
     if (kind === 'getter') Object.defineProperty(h.w.navigator, 'audioSession', { get() { throw Error('restricted'); } });
@@ -901,61 +755,31 @@ test('absent, restricted or throwing AudioSession APIs do not block reference or
   }
 });
 
-test('native iOS calibration preserves its PCM target before and after WebView reference playback', async (t) => {
+test('native speech and WebView word clips can alternate without changing output levels', async (t) => {
   const h = nativeSpeechHarness(t), route = playbackSessionHarness(h);
-  h.w.LinguaNative.speechLoudness = true;
-  h.api.openPronunciationSheet();
-  [...h.w.document.querySelectorAll('button')].find((b) => b.textContent.includes('音量校准')).click();
-  const tap = (label) => h.w.document.querySelector(`[aria-label="${label}"]`).click();
-  for (const calibration of [.5, .1, .8]) {
-    h.api.setSetting('ttsCalibration', calibration);
-    tap('试听标准发音');
-    const first = h.calls.at(-1); h.pending.get(first.id).resolve(); await flush();
-    tap('播放参考音频');
-    const audio = h.media.at(-1); h.fire(audio, 'loadedmetadata'); h.fire(audio, 'seeked'); h.fire(audio, 'ended');
-    tap('试听标准发音');
-    const second = h.calls.at(-1);
-    assert.equal(second.targetLufs, first.targetLufs);
-    assert.equal(second.volume, first.volume);
-    assert.equal(second.targetLufs, -18.13189 + 20 * Math.log10(calibration / .5));
-    h.pending.get(second.id).resolve(); await flush();
-  }
-  assert.equal(h.utterances.length, 0); assert.equal(h.cancelled.length, 0);
-  assert.deepEqual(route.changes, ['playback']);
-  h.api.closeSheet(); assert.equal(h.timers.size, 0);
-});
-
-test('native iOS word-card standard/clip/standard keeps the lesson target and live calibration', async (t) => {
-  const h = nativeSpeechHarness(t), route = playbackSessionHarness(h);
-  h.w.LinguaNative.speechLoudness = true;
-  const local = { ...track, pronunciationLoudness: {
-    volume: () => .4, target: (calibration) => -24 + 20 * Math.log10(calibration / .5),
-  } };
-  const session = h.api.createPronunciation({ track: local, sentence, word });
-  t.after(() => session.dispose());
-  for (const calibration of [.5, .1, .8]) {
-    h.api.setSetting('ttsCalibration', calibration);
+  const session = h.session;
+  for (const platform of ['ios', 'android']) {
+    h.w.LinguaNative.platform = platform;
     const firstPlay = session.play('standard'), first = h.calls.at(-1);
     h.pending.get(first.id).resolve(); await firstPlay;
     await session.play('audio');
     const audio = h.media.at(-1); h.fire(audio, 'loadedmetadata'); h.fire(audio, 'seeked'); h.fire(audio, 'ended');
     const secondPlay = session.play('standard'), second = h.calls.at(-1);
-    assert.equal(second.targetLufs, first.targetLufs); assert.equal(second.volume, first.volume);
-    assert.equal(second.targetLufs, local.pronunciationLoudness.target(calibration));
+    assert.equal(first.volume, 1); assert.equal(second.volume, 1);
+    assert.deepEqual(Object.keys(second).sort(), ['id', 'lang', 'text', 'voiceURI', 'volume']);
     h.pending.get(second.id).resolve(); await secondPlay;
   }
   assert.equal(h.utterances.length, 0); assert.equal(h.cancelled.length, 0);
   assert.deepEqual(route.changes, ['playback']);
 });
 
-test('installed iOS repeats native PCM speech with live calibration and preserves the saved system voice', async (t) => {
+test('installed iOS repeats native PCM speech and preserves the saved system voice', async (t) => {
   const h = nativeSpeechHarness(t);
   const oldVoice = h.api.speechVoiceKey({ voiceURI: 'uk', lang: 'en-GB', name: 'Old WebKit name', localService: true });
-  for (const gain of [.5, .5, .1, .8]) {
-    h.api.setSetting('ttsCalibration', gain);
+  for (let i = 0; i < 4; i++) {
     const play = h.session.play('standard', { voices: { en: oldVoice } });
     const call = h.calls.at(-1);
-    assert.equal(call.voiceURI, 'uk'); assert.equal(call.volume, gain);
+    assert.equal(call.voiceURI, 'uk'); assert.equal(call.volume, 1);
     assert.equal(call.text, word.text); assert.equal(call.lang, 'en-GB');
     assert.equal(h.utterances.length, 0, 'native playback never enters Web Speech');
     h.nativeEvent(call.id); assert.equal(h.events.at(-1).state, 'playing');
@@ -982,9 +806,9 @@ test('native rapid replay cancels only the previous id; late results and page ex
   assert.equal(h.session.active, ''); assert.equal(h.timers.size, 0);
 });
 
-test('native PCM errors never fall back to the broken Web Speech volume path', async (t) => {
+test('native PCM errors never fall back to Web Speech', async (t) => {
   const h = nativeSpeechHarness(t);
-  const play = h.session.play('standard', { volumeBalance: false });
+  const play = h.session.play('standard');
   const call = h.calls[0]; assert.equal(call.volume, 1);
   h.pending.get(call.id).reject(Error('音色不可用')); await play;
   assert.equal(h.events.at(-1).message, '音色不可用'); assert.equal(h.utterances.length, 0);
@@ -995,7 +819,7 @@ test('native PCM errors never fall back to the broken Web Speech volume path', a
   assert.equal(h.events.at(-1).state, 'error'); assert.equal(h.cancelled.length, 1);
 });
 
-test('native calibration and voice previews use system voices and retain the upgrade notice', async (t) => {
+test('native voice previews use system voices and cancel when closed', async (t) => {
   const h = nativeSpeechHarness(t);
   h.api.openPronunciationSheet();
   h.w.document.querySelector('[data-voice-language="en"]').click();
@@ -1004,64 +828,7 @@ test('native calibration and voice previews use system voices and retain the upg
   radios[1].click();
   assert.equal(h.calls.at(-1).voiceURI, 'uk');
   h.api.closeSheet(); await flush();
-  [...h.w.document.querySelectorAll('button')].find((b) => b.textContent.includes('音量校准')).click();
-  assert.match(h.w.document.querySelector('.calibration-notice').textContent, /新版 IPA/);
-  h.api.setSetting('ttsCalibration', .1);
-  h.w.document.querySelector('[aria-label="试听标准发音"]').click();
-  assert.equal(h.calls.at(-1).volume, .1);
+  assert.equal(h.calls.at(-1).volume, 1);
   assert.equal(h.utterances.length, 0);
-  h.api.closeSheet(); await flush();
-  assert.equal(h.cancelled.length, 2);
-});
-
-test('iOS normalized speech sends a measured target, preserves mute and bypasses normalization when disabled', async (t) => {
-  const h = nativeSpeechHarness(t);
-  h.w.LinguaNative.speechLoudness = true;
-  const local = { ...track, pronunciationLoudness: { target: (calibration) => -24 + 20 * Math.log10(calibration / .5) } };
-  const session = h.api.createPronunciation({ track: local, sentence, word });
-  t.after(() => session.dispose());
-  for (const calibration of [.5, 1, .1]) {
-    h.api.setSetting('ttsCalibration', calibration);
-    const play = session.play('standard'), call = h.calls.at(-1);
-    assert.equal(call.targetLufs, local.pronunciationLoudness.target(calibration));
-    assert.equal(call.muted, false);
-    h.pending.get(call.id).resolve(); await play;
-  }
-  local.pronunciationLoudness.target = () => -Infinity;
-  const muted = session.play('standard'), call = h.calls.at(-1);
-  assert.equal(call.muted, true); assert.equal(call.targetLufs, -100);
-  h.pending.get(call.id).resolve(); await muted;
-  const unbalanced = session.play('standard', { volumeBalance: false }), full = h.calls.at(-1);
-  assert.equal(full.volume, 1); assert.equal('targetLufs' in full, false);
-  h.pending.get(full.id).resolve(); await unbalanced;
-});
-
-test('iOS calibration defaults to the measured bundled reference instead of a second 50 percent attenuation', async (t) => {
-  const h = nativeSpeechHarness(t); h.w.LinguaNative.speechLoudness = true;
-  h.api.openPronunciationSheet();
-  [...h.w.document.querySelectorAll('button')].find((b) => b.textContent.includes('音量校准')).click();
-  assert.equal(h.w.document.querySelector('.calibration-notice'), null);
-  h.w.document.querySelector('[aria-label="试听标准发音"]').click();
-  assert.equal(h.calls.at(-1).targetLufs, -18.13189);
-  assert.equal(h.calls.at(-1).muted, false);
-  h.api.closeSheet(); await flush();
-});
-
-test('Android native calibration and repeat playback use the same loudness target and media speech bridge', async (t) => {
-  const h = nativeSpeechHarness(t); h.w.LinguaNative.platform = 'android'; h.w.LinguaNative.speechLoudness = true;
-  h.api.openPronunciationSheet();
-  [...h.w.document.querySelectorAll('button')].find((b) => b.textContent.includes('音量校准')).click();
-  assert.equal(h.w.document.querySelector('.calibration-notice'), null);
-  for (const calibration of [.5, .1, 1]) {
-    h.api.setSetting('ttsCalibration', calibration);
-    h.w.document.querySelector('[aria-label="试听标准发音"]').click();
-    const call = h.calls.at(-1);
-    assert.equal(call.targetLufs, -18.13189 + 20 * Math.log10(calibration / .5));
-    h.pending.get(call.id).resolve(); await flush();
-  }
-  assert.equal(h.utterances.length, 0);
-  h.api.closeSheet(); await flush();
-  delete h.w.LinguaNative.speechAudio; h.w.LinguaNative.speechLoudness = false;
-  [...h.w.document.querySelectorAll('button')].find((b) => b.textContent.includes('音量校准')).click();
-  assert.match(h.w.document.querySelector('.pronunciation-calibration').textContent, /新版 APK/);
+  assert.equal(h.cancelled.length, 1);
 });

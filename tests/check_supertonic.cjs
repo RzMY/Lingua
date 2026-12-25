@@ -67,8 +67,8 @@ const { chromium, webkit } = require(process.argv[2] || 'playwright');
       await page.unroute('https://**/*');
       await page.route('https://**/*', (route) => { errors.push('unexpected synthesis request: ' + route.request().url()); return route.abort(); });
       const result = await page.evaluate(async () => {
-        const packs = await import('/js/voice-packs.js'), { AudioLoudness } = await import('/js/audio-loudness.js');
-        const { normalizedSpeechPCM } = await import('/js/speech-pcm.js');
+        const packs = await import('/js/voice-packs.js');
+        const { playbackSamples } = await import('/js/speech-pcm.js');
         const cases = [['ja', 'ja_JP-supertonic3-female', 'こんにちは。今日はいい天気ですね。'],
           ['ko', 'ko_KR-supertonic3-male', '안녕하세요. 오늘은 날씨가 좋아요.'],
           ['ja', 'ja_JP-supertonic3-male', '学校で日本語を勉強します。'],
@@ -77,19 +77,15 @@ const { chromium, webkit } = require(process.argv[2] || 'playwright');
         for (const [lang, id, text] of cases) {
           const started = performance.now();
           const output = await packs.synthesizeVoicePack('pack:' + id, text, lang);
-          const normalized = normalizedSpeechPCM(output.samples, output.sampleRate, -24);
-          let peak = 0, rawPeak = 0;
-          for (const n of normalized) peak = Math.max(peak, Math.abs(n));
-          for (const n of output.samples) rawPeak = Math.max(rawPeak, Math.abs(n));
-          const rawMeter = new AudioLoudness(output.sampleRate, 1); rawMeter.add([output.samples]);
-          const applied = Math.min(4, 10 ** ((-24 - rawMeter.value()) / 20), 10 ** (-1 / 20) / rawPeak);
-          const meter = new AudioLoudness(output.sampleRate, 1); meter.add([normalized]);
+          const samples = playbackSamples(output.samples, output.sampleRate);
+          let peak = 0;
+          for (const n of samples) peak = Math.max(peak, Math.abs(n));
           const replay = await packs.synthesizeVoicePack('pack:' + id, text, lang);
           const { encodeWav } = await import('/js/workbench-media.js');
-          const bytes = new Uint8Array(await encodeWav([normalized], output.sampleRate).arrayBuffer());
+          const bytes = new Uint8Array(await encodeWav([samples], output.sampleRate).arrayBuffer());
           let binary = ''; for (let i = 0; i < bytes.length; i += 8192) binary += String.fromCharCode(...bytes.subarray(i, i + 8192));
-          results.push({ lang, id, seconds: normalized.length / output.sampleRate, rate: output.sampleRate,
-            time: performance.now() - started, lufs: meter.value(), expected: rawMeter.value() + 20 * Math.log10(applied), peak,
+          results.push({ lang, id, seconds: samples.length / output.sampleRate, rate: output.sampleRate,
+            time: performance.now() - started, peak,
             same: replay.samples.every((n, i) => n === output.samples[i]), wav: btoa(binary) });
         }
         return results;
@@ -97,8 +93,7 @@ const { chromium, webkit } = require(process.argv[2] || 'playwright');
       for (const output of result) {
         console.log(name, 'synthesis measurement', JSON.stringify({ ...output, wav: undefined }));
         assert.equal(output.rate, 44100); assert.ok(output.seconds > 1 && output.seconds < 15);
-        assert.ok(Math.abs(output.lufs - output.expected) < .01, `${output.lang} output ${output.lufs} LUFS`);
-        assert.ok(output.peak <= 10 ** (-1 / 20) + 1e-7); assert.ok(output.same);
+        assert.ok(output.peak > 0 && output.peak <= 1); assert.ok(output.same);
         await fs.writeFile(`.cache/voice-pack-qa/supertonic/${name}-${output.id}.wav`, Buffer.from(output.wav, 'base64'));
         delete output.wav;
       }
@@ -106,6 +101,13 @@ const { chromium, webkit } = require(process.argv[2] || 'playwright');
       // Preview reuses exact sample PCM from the above inference; wait for actual completion.
       await page.waitForFunction(() => !document.querySelector('.voice-listen.is-playing'), null, { timeout: 60000 });
       const status = await page.locator('.voice-options + [role=status]').textContent(); assert.equal(status, '');
+      if (name === 'webkit') {
+        const calls = await page.evaluate(() => window.nativePCMCalls);
+        assert.equal(calls.length, 1);
+        assert.deepEqual(Object.keys(calls[0]).sort(), ['id', 'pcm', 'sampleRate']);
+        assert.equal(calls[0].sampleRate, 44100);
+        assert.ok(calls[0].pcm > 0);
+      }
       for (const width of [320, 390]) for (const theme of ['light', 'dark']) {
         await page.setViewportSize({ width, height: 844 });
         await page.evaluate(async (theme) => (await import('/js/settings.js')).setSetting('theme', theme), theme);

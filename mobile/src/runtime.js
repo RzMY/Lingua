@@ -276,7 +276,7 @@ async function initialize() {
     getNativeInfo: async () => ({ platform: Capacitor.getPlatform(), build: (await App.getInfo()).build }),
     save, state, currentVersion: version });
   let marked = false;
-  let speechAudio = null, speechVoices = [], speechLoudness = false, speechPCM = false;
+  let speechAudio = null, speechVoices = [], speechPCM = false;
   if (Capacitor.isPluginAvailable('SpeechAudio')) {
     try {
       const capabilities = await SpeechAudio.capabilities();
@@ -284,7 +284,6 @@ async function initialize() {
         await SpeechAudio.addListener('stateChanged', (detail) => window.dispatchEvent(new CustomEvent('native-speech-state', { detail })));
         speechAudio = SpeechAudio;
         speechVoices = capabilities.voices || [];
-        speechLoudness = capabilities.loudnessNormalization === true;
         speechPCM = capabilities.externalPCM === true;
       }
     } catch { /* Older binaries retain Web Speech; PCM playback requires a new APK/IPA. */ }
@@ -325,7 +324,7 @@ async function initialize() {
     captionPip,
     audioPlayer,
     nativeVideoAudio,
-    speechAudio, speechVoices, speechLoudness, speechPCM,
+    speechAudio, speechVoices, speechPCM,
     refreshCaptionPip,
     async markReady() {
       if (marked) return; marked = true;
