@@ -86,6 +86,7 @@ test('persisted iOS development snapshots are covered by native controller tests
   assert.match(commands[build], /-scheme DevelopmentViewTests/);
   assert.match(commands[build], /-configuration Debug/);
   assert.match(commands[build], /CODE_SIGNING_ALLOWED=NO/);
+  assert.match(commands[build], /COMPILER_INDEX_STORE_ENABLE=NO/);
   for (const i of [build, run]) assert.match(commands[i], /platform=iOS Simulator,id=\$SIMULATOR_ID/);
   assert.match(commands[wait], /"\$SIMULATOR_ID" -b/);
   assert.ok(simulator.steps[wait]['timeout-minutes'] > 0);

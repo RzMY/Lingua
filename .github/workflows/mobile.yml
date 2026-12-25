@@ -216,11 +216,13 @@ jobs:
         timeout-minutes: 3
         run: python3 mobile/scripts/ios-simulator.py
       - name: Build simulator tests
+        # CI runs the test bundle directly and has no editor consuming the Debug index.
         run: >-
           xcodebuild -project ios/App/App.xcodeproj -scheme DevelopmentViewTests
           -configuration Debug -destination "platform=iOS Simulator,id=$SIMULATOR_ID"
           -disableAutomaticPackageResolution -clonedSourcePackagesDirPath "$RUNNER_TEMP/SourcePackages"
-          -derivedDataPath ios/App/build-simulator CODE_SIGNING_ALLOWED=NO build-for-testing
+          -derivedDataPath ios/App/build-simulator -showBuildTimingSummary
+          CODE_SIGNING_ALLOWED=NO COMPILER_INDEX_STORE_ENABLE=NO build-for-testing
       # A cold simulator competes with package resolution and compilation on hosted Macs.
       - name: Boot iOS Simulator and wait for readiness
         timeout-minutes: 15
