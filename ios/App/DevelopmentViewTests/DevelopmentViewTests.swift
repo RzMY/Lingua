@@ -61,25 +61,31 @@ final class DevelopmentViewTests: XCTestCase {
         let deadline = ProcessInfo.processInfo.systemUptime + 20
         let condition = resource ? "window.resourceText === 'snapshot-resource'" : "window.snapshotReady === true"
         let probe = """
-            window.snapshotError || (\(condition) ? location.href : 'waiting for ' + location.href)
+            window.snapshotError ? 'error: ' + window.snapshotError :
+              (\(condition) ? location.href : 'waiting for ' + location.href)
             """
         var last = "no script result"
-        var pending = false
+        var pending: Task<Void, Never>?
+        defer { pending?.cancel() }
         // Keep the deadline active even if WebKit stops answering a JS evaluation.
         while ProcessInfo.processInfo.systemUptime < deadline {
             if last == url.absoluteString && web.url == url { return }
-            if !pending && web.url == url && !web.isLoading {
-                pending = true
-                web.evaluateJavaScript(probe) { value, error in
-                    last = error?.localizedDescription ?? (value as? String ?? "no script result")
-                    pending = false
+            if last.hasPrefix("error: ") { break }
+            if pending == nil && web.url == url && !web.isLoading {
+                pending = Task { @MainActor in
+                    defer { pending = nil }
+                    do {
+                        last = try await web.evaluateJavaScript(probe) as? String ?? "no script result"
+                    } catch {
+                        last = error.localizedDescription
+                    }
                 }
             }
             try await Task.sleep(nanoseconds: 50_000_000)
         }
         let message = "Round \(round + 1), expected \(url), resource=\(resource), " +
-            "actual=\(web.url?.absoluteString ?? "nil"), loading=\(web.isLoading), pending=\(pending), last=\(last)"
-        throw NSError(domain: "SnapshotTimeout", code: 1, userInfo: [NSLocalizedDescriptionKey: message])
+            "actual=\(web.url?.absoluteString ?? "nil"), loading=\(web.isLoading), pending=\(pending != nil), last=\(last)"
+        throw NSError(domain: "SnapshotReadiness", code: 1, userInfo: [NSLocalizedDescriptionKey: message])
     }
 
     @MainActor
@@ -107,6 +113,8 @@ final class DevelopmentViewTests: XCTestCase {
             XCTAssertEqual(web.url, player)
             let playerLoads = try await web.evaluateJavaScript("window.snapshotLoads") as? Int
             XCTAssertEqual(playerLoads, round * 2 + 2)
+            let playerData = try await web.evaluateJavaScript("localStorage.getItem('retained')") as? String
+            XCTAssertEqual(playerData, "user-data", "Storage lost during navigation in round \(round + 1)")
             _ = try await web.evaluateJavaScript("""
                 fetch('./assets/test.txt').then(r => r.text()).then(t => window.resourceText = t)
                   .catch(error => window.snapshotError = String(error));

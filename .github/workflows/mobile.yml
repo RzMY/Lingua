@@ -78,9 +78,9 @@ jobs:
       - name: Build APKs
         working-directory: android
         env:
-          ANDROID_KEYSTORE_PASSWORD: ${{ env.ANDROID_KEYSTORE_PATH && secrets.ANDROID_KEYSTORE_PASSWORD || '' }}
-          ANDROID_KEY_ALIAS: ${{ env.ANDROID_KEYSTORE_PATH && secrets.ANDROID_KEY_ALIAS || '' }}
-          ANDROID_KEY_PASSWORD: ${{ env.ANDROID_KEYSTORE_PATH && secrets.ANDROID_KEY_PASSWORD || '' }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ env.SIGN_RELEASE == 'true' && env.ANDROID_KEYSTORE_PATH && secrets.ANDROID_KEYSTORE_PASSWORD || '' }}
+          ANDROID_KEY_ALIAS: ${{ env.SIGN_RELEASE == 'true' && env.ANDROID_KEYSTORE_PATH && secrets.ANDROID_KEY_ALIAS || '' }}
+          ANDROID_KEY_PASSWORD: ${{ env.SIGN_RELEASE == 'true' && env.ANDROID_KEYSTORE_PATH && secrets.ANDROID_KEY_PASSWORD || '' }}
         run: bash gradlew assembleDebug assembleRelease testDebugUnitTest
       - name: Enable KVM for development WebView regression
         run: |
