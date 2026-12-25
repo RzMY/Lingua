@@ -4,6 +4,43 @@ import Capacitor
 import WebKit
 import UIKit
 
+/// Only one exact seek runs at a time. Snapshots always expose the newest requested position.
+struct PlaybackSeeks {
+    struct Request: Equatable {
+        let id: UInt64
+        let position: Double
+    }
+    enum Completion: Equatable {
+        case stale, next(Request), landed, cancelled
+    }
+
+    private var sequence: UInt64 = 0
+    private var active: Request?
+    private var latest: Request?
+    var target: Double? { latest?.position }
+
+    mutating func enqueue(_ position: Double) -> Request? {
+        sequence &+= 1
+        let request = Request(id: sequence, position: position)
+        latest = request
+        guard active == nil else { return nil }
+        active = request
+        return request
+    }
+
+    mutating func complete(_ request: Request, finished: Bool) -> Completion {
+        guard active == request, let target = latest else { return .stale }
+        // A successful seek also satisfies a newer request for the exact same point.
+        if target.id != request.id && (!finished || target.position != request.position) {
+            active = target
+            return .next(target)
+        }
+        active = nil
+        latest = nil
+        return finished ? .landed : .cancelled
+    }
+}
+
 /// File-backed audio playback lives outside WKWebView, including when the web process is suspended.
 @objc(AudioPlayerPlugin)
 final class AudioPlayerPlugin: CAPPlugin, CAPBridgedPlugin {
@@ -25,7 +62,7 @@ final class AudioPlayerPlugin: CAPPlugin, CAPBridgedPlugin {
     private var expectedBytes = 0, writtenBytes = 0, revision = 0, serial = 0
     private var desiredRate: Float = 1
     private var desiredPlaying = false, ended = false, interrupted = false, resumeAfterInterruption = false
-    private var seekTarget: Double?
+    private var seeks = PlaybackSeeks()
     private var loopStart: Double?, loopEnd: Double?, repeatAll = false
     private var readyCall: CAPPluginCall?, readyTimeout: DispatchWorkItem?
     private var lastNowPlaying = ""
@@ -48,7 +85,7 @@ final class AudioPlayerPlugin: CAPPlugin, CAPBridgedPlugin {
         return value.isFinite ? max(0, value) : 0
     }
     private var position: Double {
-        let value = seekTarget ?? player?.currentTime().seconds ?? 0
+        let value = seeks.target ?? player?.currentTime().seconds ?? 0
         return value.isFinite ? max(0, value) : 0
     }
     private var waiting: Bool { player?.timeControlStatus == .waitingToPlayAtSpecifiedRate }
@@ -57,7 +94,7 @@ final class AudioPlayerPlugin: CAPPlugin, CAPBridgedPlugin {
         return ["session": session, "serial": serial, "revision": revision,
                 "position": position, "duration": duration, "rate": desiredRate,
                 "paused": !desiredPlaying || interrupted, "ended": ended,
-                "waiting": waiting, "seeking": seekTarget != nil,
+                "waiting": waiting, "seeking": seeks.target != nil,
                 "ready": player?.currentItem?.status == .readyToPlay]
     }
     private func publish(_ event: String = "timeupdate") {
@@ -141,7 +178,7 @@ final class AudioPlayerPlugin: CAPPlugin, CAPBridgedPlugin {
             ]
             self.timeObserver = player.addPeriodicTimeObserver(forInterval: CMTime(seconds: 0.1, preferredTimescale: 600), queue: .main) { [weak self] _ in
                 guard let self = self, self.player === player else { return }
-                if self.desiredPlaying, self.seekTarget == nil, let start = self.loopStart, let end = self.loopEnd,
+                if self.desiredPlaying, self.seeks.target == nil, let start = self.loopStart, let end = self.loopEnd,
                    self.position >= end || self.position < start - 0.2 {
                     self.seek(start); return
                 }
@@ -189,7 +226,7 @@ final class AudioPlayerPlugin: CAPPlugin, CAPBridgedPlugin {
                     let rate = call.getDouble("rate") ?? 1
                     guard rate.isFinite, rate >= 0.1, rate <= 4 else { call.reject("播放速度无效"); return }
                     self.desiredRate = Float(rate)
-                    if self.desiredPlaying && !self.interrupted { self.player?.rate = self.desiredRate }
+                    if self.desiredPlaying && !self.interrupted && self.seeks.target == nil { self.player?.rate = self.desiredRate }
                     self.publish("ratechange")
                 case "metadata": self.title = call.getString("title") ?? self.title; self.updateNowPlaying()
                 case "volume":
@@ -214,7 +251,7 @@ final class AudioPlayerPlugin: CAPPlugin, CAPBridgedPlugin {
         try PlaybackSession.activate()
         interrupted = false; desiredPlaying = true; ended = false
         if duration > 0 && position >= duration - 0.01 { seek(0) }
-        else { player?.playImmediately(atRate: desiredRate) }
+        else if seeks.target == nil { player?.playImmediately(atRate: desiredRate) }
         publish("play")
     }
     private func pause() {
@@ -223,18 +260,33 @@ final class AudioPlayerPlugin: CAPPlugin, CAPBridgedPlugin {
     }
     private func seek(_ value: Double) {
         guard value.isFinite, let player = player else { return }
-        let target = max(0, min(value, duration)), expectedSession = session
-        seekTarget = target; ended = false
-        player.seek(to: CMTime(seconds: target, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] finished in
-            DispatchQueue.main.async {
-                guard let self = self, self.session == expectedSession, self.player === player,
-                      finished, self.seekTarget == target else { return }
-                self.seekTarget = nil
-                if self.desiredPlaying && !self.interrupted { player.playImmediately(atRate: self.desiredRate) }
-                self.publish("seeked")
-            }
+        ended = false
+        if let request = seeks.enqueue(max(0, min(value, duration))) {
+            // Hold audio between targets without changing the user's play/pause intent.
+            player.pause()
+            performSeek(request, on: player)
         }
         publish("seeking")
+    }
+    private func performSeek(_ request: PlaybackSeeks.Request, on player: AVPlayer) {
+        let expectedSession = session
+        let time = CMTime(seconds: request.position, preferredTimescale: 600)
+        player.seek(to: time, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] finished in
+            DispatchQueue.main.async {
+                guard let self = self, self.session == expectedSession, self.player === player else { return }
+                switch self.seeks.complete(request, finished: finished) {
+                case .stale: return
+                case .next(let next): self.performSeek(next, on: player)
+                case .landed:
+                    if self.desiredPlaying && !self.interrupted { player.playImmediately(atRate: self.desiredRate) }
+                    self.publish("seeked")
+                case .cancelled:
+                    // No replacement is queued. Report the actual clock instead of a stuck target.
+                    if !self.interrupted { self.desiredPlaying = false }
+                    self.publish("pause")
+                }
+            }
+        }
     }
     @objc func state(_ call: CAPPluginCall) {
         DispatchQueue.main.async { if self.matches(call) { call.resolve(self.snapshot()) } }
@@ -255,7 +307,7 @@ final class AudioPlayerPlugin: CAPPlugin, CAPBridgedPlugin {
             self?.appActive = true; self?.publish("state")
         })
         notifications.append(center.addObserver(forName: .AVPlayerItemDidPlayToEndTime, object: item, queue: .main) { [weak self] _ in
-            guard let self = self else { return }
+            guard let self = self, self.seeks.target == nil else { return }
             if self.repeatAll || self.loopStart != nil { self.seek(self.loopStart ?? 0) }
             else { self.desiredPlaying = false; self.ended = true; self.publish("ended") }
         })
@@ -323,7 +375,7 @@ final class AudioPlayerPlugin: CAPPlugin, CAPBridgedPlugin {
         session = ""; revision = 0; serial = 0; writtenBytes = 0; expectedBytes = 0
         desiredRate = 1; desiredPlaying = false; ended = false; interrupted = false; resumeAfterInterruption = false
         lastNowPlaying = ""
-        seekTarget = nil; loopStart = nil; loopEnd = nil; repeatAll = false
+        seeks = PlaybackSeeks(); loopStart = nil; loopEnd = nil; repeatAll = false
     }
     override func shouldOverrideLoad(_ navigationAction: WKNavigationAction) -> NSNumber? {
         if navigationAction.targetFrame?.isMainFrame == true { DispatchQueue.main.async { self.cleanup() } }

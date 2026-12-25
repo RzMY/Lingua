@@ -2,6 +2,7 @@
 
 import { clamp, fmtTime, toast } from './util.js';
 import { errorMessage } from './errors.js';
+import { nativeApp } from './native.js';
 
 const SAVE_EVERY = 5000;   // ms: 播放中最多每 5 秒写一次进度
 const RESUME_GAP = 3;      // s: 距开头 / 结尾这么近就不值得续播
@@ -252,7 +253,9 @@ export function setupMediaSession({ audio, engine }) {
 
 function setupSeek({ audio, engine, dom }) {
   const hit = dom.seek.querySelector('.seek-hit');
-  let rect = null, lastSet = 0;
+  // AVPlayer 会从每个预览点继续播放。拖动时只让 Engine 预览，避免松手重播最后一小段。
+  const seekOnRelease = audio.nativeAudio && nativeApp()?.platform === 'ios';
+  let rect = null, lastSet = 0, pointerId = null;
 
   const measure = () => { rect = hit.getBoundingClientRect(); engine.setRailWidth(hit.clientWidth); };
   measure();
@@ -267,7 +270,8 @@ function setupSeek({ audio, engine, dom }) {
   const dur = () => audio.duration || engine.track?.duration || 0;
 
   const down = (e) => {
-    if (!dur()) return;
+    if (pointerId !== null || !dur()) return;
+    pointerId = e.pointerId;
     measure();
     dom.seek.classList.add('is-drag');
     try { dom.seek.setPointerCapture(e.pointerId); } catch { /* synthetic/test pointers */ }
@@ -279,26 +283,34 @@ function setupSeek({ audio, engine, dom }) {
   };
 
   const move = (e) => {
-    if (!engine.scrubbing) return;
+    if (pointerId !== e.pointerId) return;
     engine.scrubTime = ratioAt(e) * dur();
     const now = performance.now();
-    if (now - lastSet > 90) { lastSet = now; audio.currentTime = engine.scrubTime; }
+    if (!seekOnRelease && now - lastSet > 90) { lastSet = now; audio.currentTime = engine.scrubTime; }
     engine.kick();
   };
 
-  const up = (e) => {
-    if (!engine.scrubbing) return;
+  const finish = (e) => {
+    if (pointerId !== e.pointerId) return;
+    if (e.type === 'lostpointercapture' && e.target !== dom.seek) return;
+    pointerId = null;
     engine.scrubbing = false;
     dom.seek.classList.remove('is-drag');
     try { dom.seek.releasePointerCapture(e.pointerId); } catch { /* 已释放 */ }
+    if (e.type === 'lostpointercapture' || (seekOnRelease && e.type === 'pointercancel')) {
+      engine.kick();
+      return;
+    }
+    if (seekOnRelease) engine.scrubTime = ratioAt(e) * dur();
     engine.seek(engine.scrubTime);
     engine.scrollToActive();
   };
 
   dom.seek.addEventListener('pointerdown', down);
   dom.seek.addEventListener('pointermove', move);
-  dom.seek.addEventListener('pointerup', up);
-  dom.seek.addEventListener('pointercancel', up);
+  dom.seek.addEventListener('pointerup', finish);
+  dom.seek.addEventListener('pointercancel', finish);
+  dom.seek.addEventListener('lostpointercapture', finish);
 
   dom.seek.addEventListener('keydown', (e) => {
     const d = e.key === 'ArrowLeft' ? -5 : e.key === 'ArrowRight' ? 5 : 0;

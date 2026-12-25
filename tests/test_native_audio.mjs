@@ -7,7 +7,7 @@ import { fileURLToPath } from 'node:url';
 const { outputFiles } = await build({ stdin: { contents: `
   export { NativeAudio } from './web/js/native-audio.js';
   export { NativeVideo } from './web/js/native-video.js';
-  export { createOverlayPlayback, setupMediaSession } from './web/js/player.js';
+  export { createOverlayPlayback, setupMediaSession, setupPlayer } from './web/js/player.js';
   export { setupNativeCaptionPip } from './web/js/native-caption-pip.js';
   export { Engine } from './web/js/engine.js';`, resolveDir: fileURLToPath(new URL('../', import.meta.url)) },
   bundle: true, write: false, format: 'iife', globalName: 'NativeAudioTest' });
@@ -97,7 +97,84 @@ function harness(t, overrides = {}, { video: withVideo = false, reloadSource } =
   };
 }
 
+function setupSeekBar(h, platform = 'ios') {
+  const { w, audio } = h;
+  w.LinguaNative = { platform };
+  w.ResizeObserver = class { observe() {} };
+  const element = () => w.document.createElement('div');
+  const dom = { player: element(), btnPlay: element(), playText: element(), seek: element() };
+  const hit = element();
+  hit.className = 'seek-hit';
+  hit.getBoundingClientRect = () => ({ left: 10, top: 20, width: 120, height: 240 });
+  dom.seek.append(hit);
+  const engine = new w.NativeAudioTest.Engine({ audio, dom, reader: { activeS: -1 } });
+  engine.kick = () => {}; // No layout loop in this bridge fixture.
+  w.NativeAudioTest.setupPlayer({ audio, engine, dom });
+  h.calls.length = 0;
+  return {
+    engine, bar: dom.seek,
+    async point(type, x, pointerId = 1, y = 0) {
+      dom.seek.dispatchEvent(new w.PointerEvent(type, { pointerId, clientX: 10 + x, clientY: 20 + y }));
+      await flush();
+    },
+    commands: () => h.calls.filter(([name]) => name === 'command')
+      .map(([, value]) => [value.action, value.position]),
+  };
+}
+
 for (const video of [false, true]) {
+  test(`iOS ${video ? 'video' : 'audio'} scrubbing previews without playing the target twice`, async (t) => {
+    const h = harness(t, {}, { video });
+    await h.attach(); await h.audio.play(); await flush();
+    const { engine, point, commands } = setupSeekBar(h);
+    await point('pointerdown', 10);
+    for (const x of [32, 45, 60]) {
+      h.advance(100);
+      await point('pointermove', x);
+      assert.equal(engine.scrubTime, x);
+    }
+    h.advance(320);
+    assert.equal(engine.scrubbing, true);
+    assert.deepEqual(commands(), [], 'a held preview must not advance the decoder from the target');
+    assert.deepEqual(h.seeks, []);
+    await point('pointerup', 60);
+    await point('lostpointercapture', 60);
+    assert.equal(engine.scrubbing, false);
+    assert.deepEqual(commands(), [['seek', 60]]);
+    assert.equal(h.audio.paused, false);
+    assert.equal(h.audio.currentTime, 60);
+    if (video) assert.deepEqual(h.seeks, [60]);
+  });
+
+  test(`iOS paused ${video ? 'video' : 'audio'} uses the release coordinate and ignores cancelled drags`, async (t) => {
+    const h = harness(t, {}, { video });
+    await h.attach(); await flush();
+    const { engine, bar, point, commands } = setupSeekBar(h);
+    for (const cancel of ['pointercancel', 'lostpointercapture']) {
+      await point('pointerdown', 10);
+      await point('pointermove', 20);
+      await point(cancel, 20);
+      await point('pointerup', 30);
+      assert.equal(engine.scrubbing, false);
+      assert.equal(bar.classList.contains('is-drag'), false);
+      assert.deepEqual(commands(), []);
+      assert.equal(h.audio.currentTime, 0);
+    }
+    if (video) h.w.document.body.classList.add('video-rotated');
+    await point('pointerdown', 8, 1, 20);
+    bar.firstElementChild.dispatchEvent(new h.w.PointerEvent('lostpointercapture', { pointerId: 1, bubbles: true }));
+    await point('pointermove', 40, 1, 80);
+    assert.equal(engine.scrubTime, 40);
+    await point('pointerup', 25, 2, 50);
+    assert.equal(engine.scrubbing, true);
+    await point('pointerup', 61, 1, 132);
+    const target = video ? 66 : 61;
+    assert.deepEqual(commands(), [['seek', target]]);
+    assert.equal(h.audio.currentTime, target);
+    assert.equal(h.audio.paused, true);
+    if (video) assert.deepEqual(h.seeks, [target]);
+  });
+
   test(`native ${video ? 'video' : 'audio'} pauses for learning panels and resumes through the bridge`, async (t) => {
     const h = harness(t, {}, { video });
     await h.attach(); await h.audio.play(); await flush();
@@ -119,6 +196,47 @@ for (const video of [false, true]) {
       ['pause', 'pause', 'play']);
   });
 }
+
+test('iOS inline video holds its frame until the last native seek lands', async (t) => {
+  const h = harness(t, {}, { video: true });
+  await h.attach(); await h.audio.play(); await flush();
+  const { point, commands } = setupSeekBar(h);
+  const command = h.bridge.command;
+  h.bridge.command = async (value) => {
+    const state = await command(value);
+    if (value.action === 'seek') state.seeking = h.state().seeking = true;
+    return state;
+  };
+  for (const target of [30, 45]) {
+    await point('pointerdown', target);
+    await point('pointerup', target);
+    h.advance(200);
+    assert.equal(h.audio.currentTime, target);
+    assert.equal(h.audio.paused, false);
+    assert.equal(h.video.paused, true);
+    assert.deepEqual(h.seeks, []);
+  }
+  const revision = h.state().revision;
+  h.emit({ position: 30, revision: revision - 1, seeking: false });
+  assert.deepEqual(h.seeks, [], 'a late snapshot cannot put the frame at the first target');
+  h.emit({ position: 45, revision, seeking: false });
+  await flush();
+  assert.deepEqual(h.seeks, [45]);
+  assert.equal(h.video.paused, false);
+  assert.deepEqual(commands(), [['seek', 30], ['seek', 45]]);
+});
+
+test('Android keeps throttled live seeks while dragging', async (t) => {
+  const h = harness(t);
+  await h.attach();
+  const { point, commands } = setupSeekBar(h, 'android');
+  await point('pointerdown', 5);
+  await point('pointermove', 15);
+  await point('pointermove', 30);
+  assert.deepEqual(commands(), [['seek', 15]]);
+  await point('pointerup', 30);
+  assert.deepEqual(commands(), [['seek', 15], ['seek', 30]]);
+});
 
 test('audio bytes are transferred in bounded, ordered chunks without changing them', async (t) => {
   const h = harness(t);

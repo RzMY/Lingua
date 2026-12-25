@@ -103,13 +103,12 @@ export class NativeVideo extends NativeAudio {
       this._needsAlign = true; this._visualRequest = null;
       this.video.load(); this._playVideo(); return;
     }
-    // Keep the silent decoder running through native seeks. Pausing it while an
-    // HTML seek is pending can leave Android at HAVE_METADATA indefinitely.
-    // Mobile decoders may stop at metadata until play(), even with preload=auto.
-    // Warm only the muted picture, then park it at the native (paused) position.
-    // Keep decoding through its alignment seek so Android can finish that frame.
+    // Keep decoding through metadata and HTML seeks, especially on Android.
+    // On iOS hold the old inline frame while AVPlayer is positioning. Letting it
+    // advance past the target causes a visible rewind when the clocks align.
     const prepareFrame = this.readyState > 0 && (this.video.readyState < 2 || this.video.seeking);
-    this._visualPlaying = showFrames && !this.ended && !this._waiting && (!this.paused || prepareFrame);
+    const holdFrame = this.seeking && window.LinguaNative?.platform === 'ios' && !this._inVideoPip();
+    this._visualPlaying = showFrames && !this.ended && !this._waiting && (prepareFrame || (!this.paused && !holdFrame));
     if (showFrames) {
       const position = this.currentTime, drift = position - this.video.currentTime, now = performance.now();
       let rate = this.playbackRate;

@@ -3,6 +3,47 @@ import XCTest
 @testable import App
 
 final class PlaybackSessionTests: XCTestCase {
+    func testSeekBurstSkipsIntermediateTargetsAndIgnoresLateCompletion() throws {
+        var seeks = PlaybackSeeks()
+        let first = try XCTUnwrap(seeks.enqueue(32))
+        XCTAssertNil(seeks.enqueue(45))
+        XCTAssertNil(seeks.enqueue(60))
+        XCTAssertEqual(seeks.target, 60)
+        guard case .next(let last) = seeks.complete(first, finished: true) else {
+            return XCTFail("Expected a single follow-up seek")
+        }
+        XCTAssertEqual(last.position, 60)
+        XCTAssertEqual(seeks.complete(first, finished: true), .stale)
+        XCTAssertEqual(seeks.target, 60)
+        XCTAssertEqual(seeks.complete(last, finished: true), .landed)
+        XCTAssertNil(seeks.target)
+    }
+
+    func testReturningToInFlightPositionDoesNotReplayIt() throws {
+        var seeks = PlaybackSeeks()
+        let first = try XCTUnwrap(seeks.enqueue(60))
+        XCTAssertNil(seeks.enqueue(50))
+        XCTAssertNil(seeks.enqueue(60))
+        XCTAssertEqual(seeks.complete(first, finished: true), .landed)
+        XCTAssertNil(seeks.target)
+        let another = try XCTUnwrap(seeks.enqueue(60))
+        XCTAssertEqual(seeks.complete(first, finished: true), .stale)
+        XCTAssertEqual(seeks.complete(another, finished: true), .landed)
+    }
+
+    func testCancelledSeekRunsPendingTargetOrClearsSeeking() throws {
+        var seeks = PlaybackSeeks()
+        let first = try XCTUnwrap(seeks.enqueue(15))
+        XCTAssertNil(seeks.enqueue(15))
+        guard case .next(let retry) = seeks.complete(first, finished: false) else {
+            return XCTFail("The repeated target still needs to be reached")
+        }
+        XCTAssertNotEqual(retry.id, first.id)
+        XCTAssertEqual(seeks.complete(retry, finished: false), .cancelled)
+        XCTAssertNil(seeks.target)
+        XCTAssertNotNil(seeks.enqueue(20))
+    }
+
     @MainActor
     func testPlaybackRemovesDuckingAndMixingEvenWhenCategoryAndModeAlreadyMatch() throws {
         let audio = AVAudioSession.sharedInstance()
