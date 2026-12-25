@@ -18,16 +18,21 @@ def select_iphone(devices, sdk):
         for device in group:
             name = device['name']
             if name.startswith('iPhone') and device.get('isAvailable', True):
-                candidates.append((version, name == 'iPhone 17', name, device['udid'], device['state']))
+                candidates.append((version, name, device['udid'], device['state']))
     if not candidates:
         raise SystemExit(f'No available iPhone for iOS 15.4 through {sdk}')
-    return max(candidates)
+    # Match the existing CI test environment. Fall back when the image retires it.
+    def priority(candidate):
+        version, name, udid, _ = candidate
+        return (version == (18, 5), version, name == 'iPhone 16 Pro', name, udid)
+
+    return max(candidates, key=priority)
 
 
 def main():
     sdk = subprocess.check_output(['xcrun', '--sdk', 'iphonesimulator', '--show-sdk-version'], text=True).strip()
     devices = json.loads(subprocess.check_output(['xcrun', 'simctl', 'list', 'devices', 'available', '-j']))
-    version, _, name, udid, state = select_iphone(devices['devices'], sdk)
+    version, name, udid, state = select_iphone(devices['devices'], sdk)
     print(f'{name} / iOS {version[0]}.{version[1]} / SDK {sdk} / {udid} / {state}', flush=True)
     if state not in ('Booted', 'Booting'):
         subprocess.run(['xcrun', 'simctl', 'boot', udid], check=True)

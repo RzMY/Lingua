@@ -76,10 +76,22 @@ test('persisted iOS development snapshots are covered by native controller tests
   const scheme = (await read('ios/App/App.xcodeproj/xcshareddata/xcschemes/DevelopmentViewTests.xcscheme')).toString();
   assert.match(scheme, /BlueprintIdentifier="A20000000000000000000001"/);
   const workflow = parse((await read('.github/workflows/mobile.yml')).toString());
-  const step = workflow.jobs.ios.steps.find((s) => s.name === 'Verify cached development entry and recovery in iOS Simulator');
-  assert.match(step.run, /-scheme DevelopmentViewTests/);
-  assert.match(step.run, /platform=iOS Simulator/);
-  assert.match(step.run, /CODE_SIGNING_ALLOWED=NO test/);
+  const simulator = workflow.jobs['ios-simulator'];
+  const commands = simulator.steps.map((s) => s.run ?? '');
+  const boot = commands.findIndex((s) => s.includes('ios-simulator.py'));
+  const build = commands.findIndex((s) => s.includes('build-for-testing'));
+  const wait = commands.findIndex((s) => s.includes('simctl bootstatus'));
+  const run = commands.findIndex((s) => s.includes('test-without-building'));
+  assert.ok(boot >= 0 && boot < build && build < wait && wait < run);
+  assert.match(commands[build], /-scheme DevelopmentViewTests/);
+  assert.match(commands[build], /-configuration Debug/);
+  assert.match(commands[build], /CODE_SIGNING_ALLOWED=NO/);
+  for (const i of [build, run]) assert.match(commands[i], /platform=iOS Simulator,id=\$SIMULATOR_ID/);
+  assert.match(commands[wait], /"\$SIMULATOR_ID"/);
+  assert.ok(simulator.steps[wait]['timeout-minutes'] > 0);
+  assert.match(commands[run], /-xctestrun ios\/App\/build-simulator\/Build\/Products\/DevelopmentViewTests_/);
+  assert.match(commands[run], /-parallel-testing-enabled NO/);
+  assert.doesNotMatch(JSON.stringify(simulator), /secrets\.|continue-on-error/);
 });
 test('mobile release contains complete application assets and produces identical ZIP bytes twice', async () => {
   const build = () => execFileSync(process.execPath, ['mobile/scripts/build.mjs', '--release'], { cwd: root });
@@ -133,13 +145,14 @@ test('mobile release contains complete application assets and produces identical
 test('GitHub workflow exposes Android, signed iOS and update artifacts with no credentials required for PR checks', async () => {
   const workflow = parse((await read('.github/workflows/mobile.yml')).toString());
   assert.ok(workflow.on.workflow_dispatch !== undefined);
-  assert.deepEqual(Object.keys(workflow.jobs), ['frontend', 'android', 'ios', 'publish']);
+  assert.deepEqual(Object.keys(workflow.jobs), ['frontend', 'android', 'ios', 'ios-simulator', 'publish']);
   for (const name of ['frontend', 'android', 'ios']) assert.ok(workflow.jobs[name].steps.some((s) => s.uses === 'actions/upload-artifact@v4'));
   assert.equal(workflow.on.release, undefined);
   assert.deepEqual(workflow.on.push.branches, ['main']);
   assert.deepEqual(workflow.on.push.tags, ['v*']);
   assert.equal(workflow.jobs.publish.permissions.contents, 'write');
-  assert.deepEqual(workflow.jobs.publish.needs, ['frontend', 'android', 'ios']);
+  assert.deepEqual(workflow.jobs.publish.needs, ['frontend', 'android', 'ios', 'ios-simulator']);
+  for (const name of ['android', 'ios', 'ios-simulator']) assert.equal(workflow.jobs[name].needs, 'frontend');
   assert.match(workflow.jobs.publish.if, /pull_request/);
   const androidSetup = workflow.jobs.android.steps.find((s) => s.uses === 'android-actions/setup-android@v3');
   assert.doesNotMatch(androidSetup.with.packages, /(?:^|\s)tools(?:\s|$)/);
@@ -163,10 +176,10 @@ test('GitHub workflow exposes Android, signed iOS and update artifacts with no c
   const unsignedIpa = workflow.jobs.ios.steps.find((s) => s.name === 'Package unsigned IPA');
   assert.match(unsignedIpa.if, /hashFiles\('ios\/App\/build\/ipa\/Lingua\.ipa'\) == ''/);
   assert.match(unsignedIpa.env.APP_PATH, /Release-iphoneos\/App\.app/);
-  assert.match(unsignedIpa.run, /mobile-artifacts\/Lingua\.ipa/);
-  const signedIpa = workflow.jobs.ios.steps.find((s) => s.name === 'Collect signed IPA');
-  assert.match(signedIpa.if, /hashFiles\('ios\/App\/build\/ipa\/Lingua\.ipa'\) != ''/);
-  assert.match(signedIpa.run, /mobile-artifacts\/Lingua\.ipa/);
+  assert.match(unsignedIpa.run, /ditto .*ios\/App\/build\/ipa\/Lingua\.ipa/);
+  const ipa = workflow.jobs.ios.steps.find((s) => s.uses === 'actions/upload-artifact@v4');
+  assert.equal(ipa.with.path, 'ios/App/build/ipa/Lingua.ipa');
+  assert.equal(ipa.with['if-no-files-found'], 'error');
   const config = JSON.parse(await read('capacitor.config.json'));
   assert.equal(config.plugins.CapacitorUpdater.autoUpdate, false);
   assert.equal(config.plugins.CapacitorUpdater.statsUrl, '');
