@@ -155,7 +155,7 @@ async function mediaDuration(file, signal) {
   }
 }
 
-async function decodeMedia(file, { signal, onStage = () => {}, sampleRate, duration, channels } = {}) {
+export async function decodeMedia(file, { signal, onStage = () => {}, sampleRate, duration, channels } = {}) {
   const Offline = globalThis.OfflineAudioContext || globalThis.webkitOfflineAudioContext;
   if (!Offline) throw new Error('当前浏览器不支持本地音频转换，请使用新版 Chrome、Edge 或 Safari');
   signal?.throwIfAborted();
@@ -242,7 +242,7 @@ function segmentDecodeError(message, { duration, channels }) {
   return Object.assign(new Error(message), { code: 'SEGMENT_DECODE', duration, channels });
 }
 
-/** Bounded decode windows for ASR conversion. */
+/** Bounded decode windows for ASR conversion and individual favorite clips. */
 export async function audioDecodePlan(file, { signal, onStage = () => {} } = {}) {
   const head = new Uint8Array(await file.slice(0, 12).arrayBuffer());
   let plan;
@@ -250,9 +250,11 @@ export async function audioDecodePlan(file, { signal, onStage = () => {} } = {})
     plan = await extractMp4Audio(file, { signal, onStage, segmented: true });
   } else {
     const info = await wavInfo(file, signal);
-    if (info) plan = { ...info, async *segments() {
+    if (info) plan = { ...info, async *segments(from = 0, to = Infinity) {
       const frames = info.dataSize / info.block;
-      for (let start = 0; start < frames; start += info.sampleRate * 12) {
+      const window = info.sampleRate * 12;
+      for (let start = Math.floor(from / 12) * window; start < Math.min(frames, to * info.sampleRate); start += window) {
+        signal?.throwIfAborted();
         const end = Math.min(frames, start + info.sampleRate * 12);
         const a = Math.max(0, start - 256), b = Math.min(frames, end + 256);
         const header = await encodeWav(Array.from({ length: info.channels }, () => new Float32Array(1)), info.sampleRate, info.code === 3).slice(0, 44).arrayBuffer();

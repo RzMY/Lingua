@@ -7,6 +7,7 @@ import { button, buttonBar, segRow } from './rows.js';
 import { openSheet, closeSheet } from './sheet.js';
 import { errorMessage } from './errors.js';
 import { openFavoriteDetail } from './favorites-detail.js';
+import { openFavoriteExport } from './favorites-export-ui.js';
 
 const kindLabel = (f) => f.kind === 'word' ? '单词' : '句子';
 const dateLabel = (f) => new Date(f.createdAt).toLocaleDateString('zh-CN', { month: 'short', day: 'numeric' });
@@ -37,6 +38,16 @@ export function createFavoritesPage(root) {
     filters.query = input.value; limit = 40; render();
   }, 120));
   finder.append(icon('i-search', 'ic ic-sm'), input, clear);
+
+  const exportButton = button('', { glyph: 'i-upload', onPick: () => {
+    if (filters.query !== input.value) { filters.query = input.value; limit = 40; render(); }
+    if (filtered.length) openFavoriteExport(filtered, items.length);
+  } });
+  exportButton.classList.add('fav-export-button');
+  exportButton.setAttribute('aria-label', '导出');
+  exportButton.setAttribute('aria-haspopup', 'dialog');
+  exportButton.title = '导出收藏';
+  exportButton.disabled = true;
 
   const options = el('div', 'fav-filters');
   const filterRows = [];
@@ -79,7 +90,7 @@ export function createFavoritesPage(root) {
   filterButton.setAttribute('aria-haspopup', 'dialog');
   filterButton.setAttribute('aria-expanded', 'false');
   filterButton.title = '类型、语言、学习状态与排序';
-  toolbar.append(finder, review, filterButton);
+  toolbar.append(finder, review, exportButton, filterButton);
   const warning = el('p', 'warn'); warning.hidden = true;
   const undoBar = el('div', 'fav-undo'); undoBar.hidden = true;
   undoBar.setAttribute('role', 'status');
@@ -201,6 +212,7 @@ export function createFavoritesPage(root) {
     }
     activeFilters.replaceChildren(...chips); activeFilters.hidden = !chips.length;
     review.disabled = !items.length;
+    exportButton.disabled = !filtered.length;
     list.replaceChildren(...filtered.slice(0, limit).map(card));
     more.hidden = filtered.length <= limit;
     if (!filtered.length) {

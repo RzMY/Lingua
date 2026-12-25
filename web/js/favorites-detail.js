@@ -9,7 +9,8 @@ import { button, buttonBar, textField } from './rows.js';
 import { openSheet } from './sheet.js';
 import { errorMessage } from './errors.js';
 import { renderMarkdown } from './md.js';
-import { createPronunciation, wordAudioRange, clipAudioRange } from './pronunciation.js';
+import { createPronunciation, favoriteAudioRange } from './pronunciation.js';
+import { showExportFormats } from './favorites-export-ui.js';
 import { readTrackCfg } from './trackcfg.js';
 
 function section(title, content) {
@@ -115,7 +116,20 @@ export function openFavoriteDetail(f, { onSave = () => {} } = {}) {
   const note = textField('学习笔记', { value: f.note, placeholder: '写下联想、用法或自己的例句…', rows: 4 });
   note.input.maxLength = 4000;
   const initialNote = note.input.value;
-  let saving = false, confirming = false, scrollTop = 0;
+  let saving = false, confirming = false, scrollTop = 0, exporting = null;
+  const exportButton = button('导出', { glyph: 'i-upload', onPick: () => {
+    if (saving || exporting || confirming) return;
+    scrollTop = view.body.scrollTop;
+    session.stop();
+    exportButton.hidden = true;
+    exporting = showExportFormats(view, [{ ...current, note: note.input.value }], {
+      draft: note.input.value !== initialNote, onBack: () => {
+        exporting = null;
+        restoreEditor(exportButton);
+      },
+    });
+  } });
+  exportButton.classList.add('fav-export-button');
   const save = button('保存笔记', { main: true, onPick: saveNote });
   async function saveNote() {
     if (saving || closed) return;
@@ -131,20 +145,23 @@ export function openFavoriteDetail(f, { onSave = () => {} } = {}) {
     } finally { saving = false; save.disabled = false; note.input.disabled = false; }
   }
 
-  function restoreEditor() {
+  function restoreEditor(focus = note.input) {
     confirming = false;
+    exportButton.hidden = false;
     view.title.textContent = '收藏详情';
     view.sheet.classList.add('sheet-tall');
     view.body.replaceChildren(body);
     view.body.scrollTop = scrollTop;
-    note.input.focus({ preventScroll: true });
+    focus.focus({ preventScroll: true });
   }
 
   function beforeClose() {
     if (saving) return false;
+    if (exporting) { exporting.back(); return false; }
     if (confirming) { restoreEditor(); return false; }
     if (note.input.value === initialNote) return;
     confirming = true; scrollTop = view.body.scrollTop;
+    exportButton.hidden = true;
     session.stop();
     const prompt = el('div', 'confirm');
     prompt.append(el('p', 'confirm-t', '笔记尚未保存。'));
@@ -164,12 +181,12 @@ export function openFavoriteDetail(f, { onSave = () => {} } = {}) {
     toast(await copyText([current.text, current.reading, current.roman, learning.textContent, note.input.value].filter(Boolean).join('\n')) ? '已复制' : '复制失败');
   } }), save));
   function dispose() {
-    closed = true; session.dispose(); blob = null;
+    closed = true; exporting?.dispose(); session.dispose(); blob = null;
     window.removeEventListener('pagehide', leave);
   }
   function leave() { view.close(); }
   window.addEventListener('pagehide', leave);
-  const view = openSheet('收藏详情', body, { cls: 'sheet-tall', onClose: dispose, onBeforeClose: beforeClose });
+  const view = openSheet('收藏详情', body, { cls: 'sheet-tall', actions: [exportButton], onClose: dispose, onBeforeClose: beforeClose });
 
   void (async () => {
     try {
@@ -183,8 +200,7 @@ export function openFavoriteDetail(f, { onSave = () => {} } = {}) {
       }
       const { track, location } = content;
       sourceTrack.duration = track?.duration || record?.duration || 0;
-      const wordRange = location?.w ? wordAudioRange(location.s, location.w, sourceTrack.duration) : null;
-      const range = wordRange || clipAudioRange(location?.s || (!track ? f : null), sourceTrack.duration);
+      const { wordRange, range } = favoriteAudioRange(f, track, location, sourceTrack.duration);
       if (!record || record.audio?.missing) audioMessage = '原文音频不可用，请补充源媒体文件';
       else if (!range) audioMessage = '原文已变化，暂时无法定位音频片段';
       else {

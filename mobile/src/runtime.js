@@ -211,7 +211,7 @@ async function check(manual = false) {
       button('重试', () => check(true), 'native-button native-button-primary'));
   }
 }
-async function exportFile(blob, name) {
+async function exportFile(blob, name, signal) {
   // Android's chooser resolves before the receiving app finishes reading the URI.
   // Keep unique cache files for a day; iOS reports completion after the activity finishes.
   const directory = Directory.Cache;
@@ -221,15 +221,26 @@ async function exportFile(blob, name) {
       await Filesystem.deleteFile({ directory, path: 'exports/' + file.name }).catch(() => {});
     }
   }
-  const data = await new Promise((resolve, reject) => {
+  const encode = (part) => new Promise((resolve, reject) => {
     const reader = new FileReader(); reader.onload = () => resolve(String(reader.result).split(',')[1]);
-    reader.onerror = () => reject(reader.error || Error('无法读取导出文件')); reader.readAsDataURL(blob);
+    reader.onerror = () => reject(reader.error || Error('无法读取导出文件')); reader.readAsDataURL(part);
   });
   const path = 'exports/' + crypto.randomUUID() + '-' + name.replace(/[^\p{L}\p{N}._-]/gu, '_');
-  const result = await Filesystem.writeFile({ directory: Directory.Cache, path, data, recursive: true });
-  try { await Share.share({ title: name, files: [result.uri] }); }
-  finally {
-    if (Capacitor.getPlatform() !== 'android') await Filesystem.deleteFile({ directory, path }).catch(() => {});
+  // Decks can contain thousands of recordings. Bound each base64 bridge transfer.
+  const chunk = 384 * 1024;
+  let uri, shared = false;
+  try {
+    for (let start = 0; start < blob.size || start === 0; start += chunk) {
+      signal?.throwIfAborted();
+      const data = await encode(blob.slice(start, start + chunk));
+      if (start) await Filesystem.appendFile({ directory, path, data });
+      else ({ uri } = await Filesystem.writeFile({ directory, path, data, recursive: true }));
+    }
+    signal?.throwIfAborted();
+    await Share.share({ title: name, files: [uri] });
+    shared = true;
+  } finally {
+    if (!shared || Capacitor.getPlatform() !== 'android') await Filesystem.deleteFile({ directory, path }).catch(() => {});
   }
 }
 async function initialize() {
@@ -276,7 +287,7 @@ async function initialize() {
     getNativeInfo: async () => ({ platform: Capacitor.getPlatform(), build: (await App.getInfo()).build }),
     save, state, currentVersion: version });
   let marked = false;
-  let speechAudio = null, speechVoices = [], speechPCM = false;
+  let speechAudio = null, speechVoices = [], speechPCM = false, speechExport = false;
   if (Capacitor.isPluginAvailable('SpeechAudio')) {
     try {
       const capabilities = await SpeechAudio.capabilities();
@@ -285,6 +296,7 @@ async function initialize() {
         speechAudio = SpeechAudio;
         speechVoices = capabilities.voices || [];
         speechPCM = capabilities.externalPCM === true;
+        speechExport = capabilities.exportPCM === true;
       }
     } catch { /* Older binaries retain Web Speech; PCM playback requires a new APK/IPA. */ }
   }
@@ -324,7 +336,7 @@ async function initialize() {
     captionPip,
     audioPlayer,
     nativeVideoAudio,
-    speechAudio, speechVoices, speechPCM,
+    speechAudio, speechVoices, speechPCM, speechExport,
     refreshCaptionPip,
     async markReady() {
       if (marked) return; marked = true;

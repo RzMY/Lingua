@@ -53,13 +53,19 @@ export const favoriteWordKey = (track, lang, i, j, word, text) =>
   `${track}|${lang}|${i}|${j}|${hash53(word + '\u0001' + text)}`;
 
 export function favoriteLocation(f, track) {
-  const matches = track.sentences.map((s, i) => ({ s, i })).filter(({ s }) => clean(s.text) === f.context);
-  matches.sort((a, b) => Math.abs(a.s.start - f.start) - Math.abs(b.s.start - f.start));
-  const match = matches.find(({ i }) => i === f.sentence) || matches[0];
-  if (!match) return null;
-  const words = match.s.words || [];
+  // Most batch exports still have the original sentence index.
+  let i = f.sentence;
+  if (clean(track.sentences[i]?.text) !== f.context) {
+    i = -1;
+    track.sentences.forEach((s, index) => {
+      if (clean(s.text) === f.context && (i < 0 ||
+        Math.abs(s.start - f.start) < Math.abs(track.sentences[i].start - f.start))) i = index;
+    });
+  }
+  if (i < 0) return null;
+  const s = track.sentences[i], words = s.words || [];
   const j = f.kind !== 'word' ? -1 : words[f.word]?.text === f.text ? f.word : words.findIndex((w) => w.text === f.text);
-  return { ...match, j, w: j >= 0 ? words[j] : null };
+  return { s, i, j, w: j >= 0 ? words[j] : null };
 }
 
 function explanationSnapshot(chat, text) {
@@ -86,9 +92,11 @@ export function mergeFavoriteContent(old, fresh) {
   return next;
 }
 
-export async function readFavoriteContent(f) {
-  const data = await get('data', f.track);
-  const track = data ? Track.fromData(data) : null;
+export async function readFavoriteContent(f, track) {
+  if (track === undefined) {
+    const data = await get('data', f.track);
+    track = data ? Track.fromData(data) : null;
+  }
   const location = track ? favoriteLocation(f, track) : null;
   const i = location?.i ?? f.sentence, j = location?.j ?? f.word;
   const [meaning, chat, translation] = await Promise.all([
@@ -101,6 +109,7 @@ export async function readFavoriteContent(f) {
   learning.explanations = explanationSnapshot(chat, f.context);
   const fresh = { reading: clean(w?.read || meaning?.reading), roman: clean(w?.roman), lemma: clean(w?.lemma),
     pos: clean(meaning?.pos || (w && track.posLabel(w.pos))), gloss: clean(meaning?.gloss), explanation: clean(meaning?.note),
-    translation: clean(translation || s.translation), targetLang: f.targetLang, learning };
+    translation: clean(s.translations?.[f.targetLang] ?? (translation ||
+      (!s.translationLang || s.translationLang === f.targetLang ? s.translation : ''))), targetLang: f.targetLang, learning };
   return { favorite: mergeFavoriteContent(f, fresh), track, location };
 }

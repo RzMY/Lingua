@@ -1,11 +1,24 @@
 /* 收藏页使用轻边框与留白突出词句，配色跟随首页主题。 */
 .favorites { padding-top: 4px; color: var(--ink); }
+.sheet-acts .fav-export-button { min-height: 44px; padding: 0 10px; background: transparent; border: 0; color: var(--accent-2); }
+.fav-export-row { display: flex; align-items: center; gap: 12px; padding: 14px 6px; cursor: pointer; border-bottom: 1px solid var(--line); color: var(--ink); font-size: 15px; line-height: 1.5; }
+.fav-export-row:last-child { border: 0; }
+.fav-export-row input { flex: none; width: 19px; height: 19px; accent-color: var(--accent); }
+.fav-export-row span { min-width: 0; display: grid; gap: 4px; overflow-wrap: anywhere; }
+.fav-export-row small, .fav-export-status, .fav-export-summary { color: var(--ink-3); font-size: 12px; line-height: 1.6; }
+.fav-export-list small, .fav-export-summary { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.fav-export-summary { margin: 2px 6px 6px; color: var(--ink-2); font-size: 14px; }
+.fav-export-options .fav-export-row:has(:checked) { background: var(--accent-soft); border-radius: 14px; border-color: transparent; }
+.fav-export-options .fav-export-row { padding-inline: 12px; }
+.fav-export-bar.field-acts { align-items: center; justify-content: space-between; flex-wrap: nowrap; margin: 0; color: var(--ink-2); font-size: 12px; }
+.fav-export-bar .btn { padding-inline: 12px; min-height: 44px; flex-shrink: 0; }
+.fav-export-status:not(:empty) { margin: 0 4px 8px; color: var(--ink-2); overflow-wrap: anywhere; max-height: 18vh; overflow: auto; }
 .fav-title, .fav-text, .fav-toolbar > .btn, .fav-actions .btn { color: var(--ink); }
 .fav-controls { padding: 8px 0 14px; }
 .fav-toolbar { display: flex; align-items: center; gap: 6px; }
 .fav-toolbar > .btn { flex: none; justify-content: center; min-height: 44px; padding: 8px 10px; border-color: transparent; background: transparent; font-size: 13px; white-space: nowrap; }
-.fav-toolbar .fav-filter-button { width: 44px; padding: 0; }
-.fav-filter-button > span { display: none; }
+.fav-toolbar :is(.fav-export-button, .fav-filter-button) { width: 44px; padding: 0; }
+.fav-toolbar :is(.fav-export-button, .fav-filter-button) > span { display: none; }
 .fav-filter-button.is-active { position: relative; }
 .fav-filter-button.is-active::after { content: ''; position: absolute; top: 8px; right: 8px; width: 5px; height: 5px; border-radius: 50%; background: var(--accent-2); }
 .fav-filter-button.is-active { color: var(--accent-2); background: var(--accent-soft); }
@@ -98,7 +111,10 @@
 .fav-model-note a { color: var(--accent-2); }
 @media (max-width: 359px) {
   .fav-card { padding: 14px 14px 10px; }
+  .fav-toolbar { gap: 2px; }
   .fav-toolbar > .fav-review { padding-inline: 8px; }
+  .favorites .finder { padding-inline: 8px; gap: 4px; }
+  .favorites .finder > .ic { display: none; }
   .fav-actions .btn { padding-inline: 6px; }
   .fav-actions .fav-back { padding-left: 0; }
   .fav-actions .fav-remove { padding: 0; }

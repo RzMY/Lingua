@@ -30,6 +30,13 @@ export function clipAudioRange(range, duration) {
   return end > range.start ? { start: range.start, end } : null;
 }
 
+/** 详情播放和 Anki 导出共用定位策略。原文改变时不再套用旧的时间戳。 */
+export function favoriteAudioRange(f, track, location, duration) {
+  const wordRange = location?.w ? wordAudioRange(location.s, location.w, duration) : null;
+  const range = wordRange || clipAudioRange(location?.s || (!track ? f : null), duration);
+  return { wordRange, range };
+}
+
 export function speechVoices(synth = globalThis.speechSynthesis) {
   let voices = [];
   if (nativeApp()?.speechAudio) voices = nativeApp().speechVoices || [];

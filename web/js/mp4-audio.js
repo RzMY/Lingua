@@ -1,4 +1,5 @@
 /** Lossless MP4 audio remux. Read only the index; media stays in file-backed Blob slices. */
+import { locateOffset } from './util.js';
 const MAX_INDEX = 32 * 1024 * 1024;
 const fail = (reason) => { throw new Error(`${reason}。请先用本地媒体工具导出音频后再导入`); };
 const tag = (v, p) => String.fromCharCode(...new Uint8Array(v.buffer, v.byteOffset + p, 4));
@@ -203,11 +204,12 @@ function segmentPlan({ file, v, moov, trak, mdia, mdhd, mvhd, stbl, stsd,
     return out;
   };
   return { duration: lead + duration, sampleRate, channels,
-    async *segments() {
+    async *segments(from = 0, to = Infinity) {
       // Bound decoded windows to ~12 s; overlap absorbs codec and resampling edges.
-      let first = 0;
-      if (lead) yield { silence: lead, duration: lead };
-      for (let time = 0; time < duration; time += 12) {
+      const start = Math.floor(Math.max(0, from - lead) / 12) * 12;
+      let first = locateOffset(ticks, sizes.length, (trim + start) * timescale);
+      if (lead && from < lead) yield { silence: lead, duration: lead, time: 0 };
+      for (let time = start; time < Math.min(duration, to - lead); time += 12) {
         signal?.throwIfAborted();
         const begin = trim + time, end = trim + Math.min(duration, time + 12);
         while (first + 1 < ticks.length && ticks[first + 1] / timescale <= begin) first++;

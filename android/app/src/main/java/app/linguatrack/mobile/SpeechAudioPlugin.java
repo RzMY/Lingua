@@ -114,7 +114,7 @@ public class SpeechAudioPlugin extends Plugin {
             }
         }
         JSObject result = new JSObject(); result.put("pcmVolume", true); result.put("externalPCM", true);
-        result.put("voices", voices); call.resolve(result);
+        result.put("exportPCM", true); result.put("voices", voices); call.resolve(result);
     }
     /** Downloaded voices bypass TextToSpeech and share its media output/focus lifecycle. */
     @PluginMethod public void playPCM(PluginCall call) {
@@ -164,6 +164,12 @@ public class SpeechAudioPlugin extends Plugin {
                         break;
                     }
                 }
+                if (call.getBoolean("exportPCM", false)) {
+                    Voice chosen = tts.getVoice();
+                    if (chosen == null || !chosen.getName().equals(voiceId) || chosen.isNetworkConnectionRequired()) {
+                        throw new IllegalArgumentException("没有可导出的本机音色");
+                    }
+                }
                 tts.setSpeechRate(1); tts.setPitch(1);
                 File file = File.createTempFile("lingua-speech-", ".wav", getContext().getCacheDir());
                 boolean muted = call.getBoolean("muted", false);
@@ -184,6 +190,16 @@ public class SpeechAudioPlugin extends Plugin {
             try {
                 float[] decoded = SpeechPCM.decode(raw, current.encoding, current.rate, current.channels);
                 short[] pcm = SpeechPCM.render(decoded, current.rate, current.channels, current.gain);
+                if (current.call.getBoolean("exportPCM", false)) {
+                    // Return interleaved PCM16 without starting AudioTrack or requesting audio focus.
+                    java.nio.ByteBuffer buffer = java.nio.ByteBuffer.allocate(pcm.length * 2).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+                    buffer.asShortBuffer().put(pcm);
+                    JSObject output = new JSObject();
+                    output.put("pcm", android.util.Base64.encodeToString(buffer.array(), android.util.Base64.NO_WRAP));
+                    output.put("sampleRate", current.rate); output.put("channels", current.channels);
+                    main.post(() -> { if (job == current) finish(null, "", output); });
+                    return;
+                }
                 main.post(() -> { if (job == current) play(current, pcm); });
             } catch (Exception error) { main.post(() -> { if (job == current) finish(error.getMessage(), "SPEECH_FORMAT"); }); }
         });
@@ -223,6 +239,9 @@ public class SpeechAudioPlugin extends Plugin {
         main.post(() -> { if (matches(call.getString("id", ""))) finish("发音已停止", "SPEECH_CANCELLED"); call.resolve(); });
     }
     private void finish(String message, String code) {
+        finish(message, code, null);
+    }
+    private void finish(String message, String code, JSObject output) {
         Job previous = job; job = null; main.removeCallbacks(timeout);
         if (previous != null && !previous.rendering && tts != null) tts.stop();
         if (player != null) { player.release(); player = null; }
@@ -233,7 +252,9 @@ public class SpeechAudioPlugin extends Plugin {
         }
         if (previous != null) {
             if (previous.file != null) previous.file.delete(); previous.bytes.reset();
-            if (message == null) previous.call.resolve(); else previous.call.reject(message, code);
+            if (message != null) previous.call.reject(message, code);
+            else if (output != null) previous.call.resolve(output);
+            else previous.call.resolve();
         }
     }
     @Override protected void handleOnStop() { main.post(() -> finish("发音已停止", "SPEECH_CANCELLED")); }

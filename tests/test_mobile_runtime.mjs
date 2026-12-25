@@ -52,6 +52,7 @@ async function harness(saved = {}, options = {}) {
     Filesystem: {
       readdir: async () => ({ files: [...exports].map(([path, value]) => ({ name: path.slice(8), ...value })) }),
       writeFile: async ({ path, data }) => { exports.set(path, { data, type: 'file', mtime: Date.now() }); return { uri: 'file:///' + path }; },
+      appendFile: async ({ path, data }) => { exports.get(path).data += data; },
       deleteFile: async ({ path }) => { exports.delete(path); },
     }, Directory: { Cache: 'CACHE' }, Share: { share: async (value) => { shares.push(value); } },
   };
@@ -117,9 +118,10 @@ test('PCM speech is exposed only on supporting Android/iOS binaries and forwards
 test('external PCM playback requires native speech support', async (t) => {
   for (const pcmVolume of [false, true]) {
     const h = await harness({}, { speechAudio: {
-      capabilities: async () => ({ pcmVolume, externalPCM: true }), addListener: async () => {},
+      capabilities: async () => ({ pcmVolume, externalPCM: true, exportPCM: true }), addListener: async () => {},
     } }); t.after(h.close);
     assert.equal(h.window.LinguaNative.speechPCM, pcmVolume);
+    assert.equal(h.window.LinguaNative.speechExport, pcmVolume);
   }
 });
 
@@ -593,4 +595,19 @@ test('iOS exports are removed after the sharing activity completes', async (t) =
   const h = await harness(); t.after(h.close);
   await h.window.LinguaNative.exportFile(new h.window.Blob(['backup']), 'backup.json');
   assert.equal(h.shares.length, 1); assert.equal(h.exports.size, 0);
+});
+
+test('large deck shares preserve binary chunks and cancelled exports never open the chooser', async (t) => {
+  const h = await harness({}, { platform: 'android' }); t.after(h.close);
+  const bytes = Uint8Array.from({ length: 800001 }, (_, i) => i % 251);
+  const blob = new h.window.Blob([bytes]);
+  const controller = new AbortController();
+  const append = h.window.adapters.Filesystem.appendFile;
+  h.window.adapters.Filesystem.appendFile = async (args) => { await append(args); controller.abort(); };
+  await assert.rejects(h.window.LinguaNative.exportFile(blob, 'cards.apkg', controller.signal), { name: 'AbortError' });
+  assert.equal(h.exports.size, 0);
+  assert.equal(h.shares.length, 0);
+  await h.window.LinguaNative.exportFile(blob, 'cards.apkg');
+  assert.equal(h.shares.length, 1);
+  assert.deepEqual(Buffer.from([...h.exports.values()][0].data, 'base64'), Buffer.from(bytes));
 });

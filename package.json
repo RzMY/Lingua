@@ -9,6 +9,7 @@
     "mobile:dev-cache": "node mobile/scripts/development-cache.mjs",
     "icons": "python mobile/scripts/icons.py",
     "voices:vendor": "node mobile/scripts/voice-runtime.mjs",
+    "anki:vendor": "node mobile/scripts/anki-runtime.mjs",
     "mobile:sync": "npm run mobile:permissions && npm run mobile:build && cap sync",
     "mobile:android": "cap open android",
     "mobile:ios": "cap open ios",
@@ -45,6 +46,7 @@
     "fflate": "0.8.3",
     "jsdom": "30.1.0",
     "onnxruntime-web": "1.18.0",
+    "sql.js": "1.17.0",
     "yaml": "2.9.1"
   },
   "private": true,

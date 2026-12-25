@@ -65,7 +65,7 @@ final class SpeechAudioPlugin: CAPPlugin, CAPBridgedPlugin, AVAudioPlayerDelegat
                 ["voiceURI": voice.identifier, "name": voice.name, "lang": voice.language,
                  "localService": true, "default": voice.language == AVSpeechSynthesisVoice.currentLanguageCode()] as [String: Any]
             }
-            call.resolve(["pcmVolume": true, "externalPCM": true, "voices": voices])
+            call.resolve(["pcmVolume": true, "externalPCM": true, "exportPCM": true, "voices": voices])
         }
     }
 
@@ -190,6 +190,13 @@ final class SpeechAudioPlugin: CAPPlugin, CAPBridgedPlugin, AVAudioPlayerDelegat
         do {
             let wav = try SpeechPCM.wav(samples, sampleRate: rate, channels: channels, gain: gain)
             samples.removeAll(keepingCapacity: false)
+            if pending?.getBool("exportPCM") == true {
+                // SpeechPCM.wav emits a 44-byte header and interleaved signed PCM16.
+                let output: JSObject = ["pcm": wav.dropFirst(44).base64EncodedString(),
+                                        "sampleRate": Int(rate.rounded()), "channels": channels]
+                finish(output: output)
+                return
+            }
             let output = try AVAudioPlayer(data: wav)
             output.delegate = self; output.volume = 1
             try PlaybackSession.activate()
@@ -224,7 +231,7 @@ final class SpeechAudioPlugin: CAPPlugin, CAPBridgedPlugin, AVAudioPlayerDelegat
         finish(error: "原生发音解码失败", code: "SPEECH_PLAYBACK")
     }
 
-    private func finish(error: String? = nil, code: String = "SPEECH_CANCELLED") {
+    private func finish(error: String? = nil, code: String = "SPEECH_CANCELLED", output: JSObject? = nil) {
         let call = pending
         job = ""; pending = nil
         watchdog?.cancel(); watchdog = nil
@@ -236,7 +243,9 @@ final class SpeechAudioPlugin: CAPPlugin, CAPBridgedPlugin, AVAudioPlayerDelegat
         #if DEBUG
         if call != nil { NSLog("[LinguaPlayback] speech=finish result=%@", error == nil ? "ok" : code) }
         #endif
-        if let error = error { call?.reject(error, code) } else { call?.resolve() }
+        if let error = error { call?.reject(error, code) }
+        else if let output = output { call?.resolve(output) }
+        else { call?.resolve() }
         // Do not deactivate the shared session: the main lesson may immediately resume.
     }
 }
