@@ -183,10 +183,46 @@ test('a transient open failure is reported without switching the session to memo
   fake.dropConnections();
   await settle();
   fake.openError = new DOMException('Connection to Indexed Database server lost', 'UnknownError');
-  await assert.rejects(store.get('tracks', 'k1', { strict: true }), { name: 'UnknownError' });
+  await assert.rejects(store.get('tracks', 'k1', { strict: true }), {
+    name: 'UnknownError', code: 'STORE_CONNECTION_LOST', phase: 'open', cause: fake.openError,
+  });
   assert.equal(await store.get('tracks', 'k1'), undefined);
   assert.equal(store.isDegraded(), false);
   fake.openError = null;
+  assert.equal(await store.get('tracks', 'k1', { strict: true }), 4);
+});
+
+test('WebKit connection loss on first open never redirects reads or writes to an empty memory library', async () => {
+  const fresh = await import('../web/js/store.js?first-open-disconnected');
+  fake.openError = new DOMException(
+    'Connection to Indexed Database server lost. Refresh the page to try again', 'UnknownError');
+  const opens = fake.opens;
+  const failure = { code: 'STORE_CONNECTION_LOST', phase: 'open', cause: fake.openError };
+  await Promise.all([
+    assert.rejects(fresh.values('tracks', { strict: true }), failure),
+    assert.rejects(fresh.writeBatch({ tracks: [{ key: 'k1', value: 'overwrite' }] }), failure),
+  ]);
+  assert.equal(fake.opens, opens + 1);
+  assert.equal(fresh.isDegraded(), false);
+  await assert.rejects(fresh.values('tracks', { strict: true }), failure);
+  assert.equal(fake.opens, opens + 2, 'each explicit retry opens once');
+  fake.openError = null;
+  assert.equal(await fresh.get('tracks', 'k1', { strict: true }), 4);
+});
+
+test('transaction disconnects get one reconnect attempt before reporting the failing phase', async () => {
+  const cause = new DOMException('Connection to Indexed Database server lost', 'UnknownError');
+  let attempts = 0;
+  fake.holdRequest = (_tx, request) => {
+    attempts++;
+    request.error = cause;
+    return false;
+  };
+  await assert.rejects(store.values('tracks', { strict: true }), {
+    code: 'STORE_CONNECTION_LOST', phase: 'transaction', cause,
+  });
+  assert.equal(attempts, 2);
+  fake.holdRequest = null;
   assert.equal(await store.get('tracks', 'k1', { strict: true }), 4);
 });
 

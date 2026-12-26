@@ -44,9 +44,21 @@ const REPLAY = Symbol('replay');   // 事务被页面冻结打断, 恢复后重�
 
 export const isDegraded = () => degraded;
 
-function busy() {
+// WebKit 的存储进程退出后，同一文档里的 indexedDB.open 也可能一直失败。
+// 只标记明确的断连，保留原生异常和出错阶段供诊断；是否重载由界面决定。
+function storeFailure(cause, phase) {
+  if (cause?.name !== 'UnknownError' || !/\bConnection to Indexed Database server lost\b/i.test(cause.message)) {
+    return cause;
+  }
+  return Object.assign(new Error(cause.message, { cause }), {
+    name: cause.name, code: 'STORE_CONNECTION_LOST', phase,
+  });
+}
+
+function busy(phase) {
   const error = new Error('本地存储暂时没有响应，请稍后重试');
   error.name = 'StoreBusyError';
+  error.phase = phase;
   return error;
 }
 // ---------------------------------------------------------------- 页面生命周期
@@ -122,7 +134,7 @@ function retire(db) {
 
 /**
  * 打开或复用连接。只有本文档第一次打开就失败 (隐私模式 / file://) 才永久降级到内存;
- * 打开过之后的失败、超时和页面冻结期间的失败都只报给这一次调用, 下次重新打开。
+ * 打开过之后的失败、断连、超时和页面冻结期间的失败都只报给这一次调用, 下次重新打开。
  */
 function connect() {
   if (conn) return conn;
@@ -133,7 +145,7 @@ function connect() {
     try { request = indexedDB.open(DB_NAME, DB_VER); }
     catch (error) { reject(error); return; }
     // 被其他页面的旧连接挡住 (blocked) 时继续等待, 超时才放弃, 不再当成存储不可用。
-    const dog = watchdog(STALL_MS, () => { abandoned = true; reject(busy()); });
+    const dog = watchdog(STALL_MS, () => { abandoned = true; reject(busy('open')); });
     request.onupgradeneeded = () => {
       const db = request.result;
       // 升级只新增 store: v2 音频库, v3 字幕原件, v4 音频分块, v5 收藏。
@@ -155,12 +167,14 @@ function connect() {
       resolve(db);
     };
     request.onerror = () => { dog.stop(); reject(request.error || new Error('open failed')); };
+  }).catch((cause) => {
+    if (conn === attempt) conn = null;
+    const error = storeFailure(cause, 'open');
+    if (!opened && startedAt === epoch && error?.name !== 'StoreBusyError'
+        && error?.code !== 'STORE_CONNECTION_LOST') degraded = true;
+    throw error;
   });
   conn = attempt;
-  attempt.catch((error) => {
-    if (conn === attempt) conn = null;
-    if (!opened && startedAt === epoch && error?.name !== 'StoreBusyError') degraded = true;
-  });
   return attempt;
 }
 
@@ -197,7 +211,7 @@ async function transact(stores, mode, setup, { timeoutMs = STALL_MS, fallback = 
         retire(db);
         continue;
       }
-      throw error;
+      throw storeFailure(error, 'transaction');
     }
     if (outcome !== REPLAY) return outcome;
   }
@@ -231,7 +245,7 @@ function once(db, stores, mode, setup, timeoutMs, fallback) {
       if (settled || !tryAbort()) return;
       const error = rollback();
       retire(db);
-      finish(reject, error || busy());
+      finish(reject, error || busy('transaction'));
     });
     // pagehide: 立刻中止, 释放锁, 页面恢复后由 transact 重跑。
     live.set(transaction, () => {

@@ -1,6 +1,7 @@
 /** Translate platform exceptions at UI boundaries. Service responses are mapped by their clients. */
 export function errorMessage(error, fallback = '操作失败，请重试') {
   const messages = {
+    STORE_CONNECTION_LOST: '本地存储连接已断开，请重新加载页面以恢复访问。',
     QuotaExceededError: '本地存储空间不足，请清理空间后重试',
     NotReadableError: '无法读取文件，请重新选择',
     NotFoundError: '文件不存在或已移除，请重新选择',

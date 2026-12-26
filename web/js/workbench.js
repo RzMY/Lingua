@@ -399,8 +399,9 @@ export function mountWorkbench(root, { onImport = () => {} } = {}) {
     } catch { return false; }
   }
 
+  const isBusy = () => !!conversion || !!request || saving;
   function update() {
-    const busy = !!conversion || !!request || saving;
+    const busy = isBusy();
     useMaster.disabled = busy || !master; useProxy.disabled = busy || !converted;
     useMaster.setAttribute('aria-pressed', String(!!master && audioFile === master.file));
     useProxy.setAttribute('aria-pressed', String(!!converted && audioFile === converted.file));
@@ -428,7 +429,7 @@ export function mountWorkbench(root, { onImport = () => {} } = {}) {
   root.replaceChildren(videoCard, proxyCard, asrCard);
   validateParams(false);
   refreshTargets();
-  return { dispose() {
+  function dispose() {
     disposed = true; conversion?.abort(); request?.abort(); preview.pause(); preview.removeAttribute('src'); preview.load();
     if (optionsOpen || targetOpen) closeSheet();
     options.remove();
@@ -436,5 +437,10 @@ export function mountWorkbench(root, { onImport = () => {} } = {}) {
     temporary.clear();
     for (const url of urls) URL.revokeObjectURL(url);
     urls.clear(); master = converted = audioFile = result = imported = null; root.replaceChildren();
-  } };
+  }
+  return {
+    get busy() { return isBusy() || !preview.paused; },
+    get hasResults() { return !!(master || converted || result); },
+    dispose,
+  };
 }

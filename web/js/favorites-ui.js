@@ -12,7 +12,7 @@ import { openFavoriteExport } from './favorites-export-ui.js';
 const kindLabel = (f) => f.kind === 'word' ? '单词' : '句子';
 const dateLabel = (f) => new Date(f.createdAt).toLocaleDateString('zh-CN', { month: 'short', day: 'numeric' });
 
-export function createFavoritesPage(root) {
+export function createFavoritesPage(root, { onReload } = {}) {
   let items = [], filtered = [], limit = 40, serial = 0, selfTest = false, removed = null;
   const filters = { query: '', kind: '', lang: '', status: '', sort: 'new' };
   const wrap = el('div', 'favorites');
@@ -238,7 +238,8 @@ export function createFavoritesPage(root) {
     } catch (error) {
       if (attempt !== serial) return;
       warning.hidden = false; warning.textContent = errorMessage(error, '收藏加载失败');
-      warning.append(button('重试', { onPick: refresh }));
+      const reload = error?.code === 'STORE_CONNECTION_LOST' && onReload;
+      warning.append(reload ? button('重新加载页面', { onPick: onReload }) : button('重试', { onPick: refresh }));
     }
   }
   window.addEventListener('focus', () => { if (!root.closest('[hidden]')) void refresh(); });

@@ -22,7 +22,7 @@ import { createTrack, flushPositions, listTracks, patchTrack, removeTrack } from
 import { MEDIA_ACCEPT, isMediaFile, mediaKind } from './media.js';
 import { probe } from './llm.js';
 import { errorMessage } from './errors.js';
-import { openSheet, closeSheet, openConfirm, openMenu } from './sheet.js';
+import { openSheet, closeSheet, openConfirm, openMenu, sheetOpen } from './sheet.js';
 import {
   sectionTitle, group, switchRow, segRow, navRow, actionRow, infoRow,
   inputField, inputRow, textField, buttonBar, button,
@@ -64,7 +64,7 @@ function ensureFavorites() {
   const body = $('favoritesBody');
   body.textContent = '正在读取收藏…';
   favoritesLoading = import('./favorites-ui.js').then(({ createFavoritesPage }) => {
-    favoritesPage = createFavoritesPage(body);
+    favoritesPage = createFavoritesPage(body, { onReload: reloadLibrary });
   }).catch((error) => {
     body.replaceChildren(el('p', 'warn', errorMessage(error, '收藏加载失败')),
       button('重试', { onPick: ensureFavorites }));
@@ -87,7 +87,9 @@ function syncExperiments() {
 
 let tracks = [];
 let pending = [];        // 正在写入库的文件 (还没有 track 记录)
-let listErr = '';
+let listErr = null;
+let renaming = 0;        // 包括等待写入的改名，刷新失败时不能移除编辑中的卡片
+const importing = () => pending.some((u) => !u.err);
 let query = '';
 let refreshVersion = 0;
 let missingFilesRow = null;
@@ -155,6 +157,7 @@ function cardOf(t) {
   const { panel, top } = panelOf(video ? 'i-video' : 'i-wave', metaOf(t), titleNode);
   let rename = null;
   const startRename = () => {
+    renaming++;
     rename = renameCard(titleNode, async (title) => {
       ++refreshVersion;
       const updated = await patchTrack(t.id, { title });
@@ -168,7 +171,11 @@ function cardOf(t) {
       // 不在收起 iOS 键盘时替换卡片；菜单闭包与显示名称同步更新。
       const key = query.trim().toLowerCase();
       if (!card.isConnected || (key && !(title + ' ' + t.id).toLowerCase().includes(key))) render();
-    }, () => card.updateTrack(t));
+    }, () => {
+      renaming--;
+      card.updateTrack(t);
+      if (listErr && !renaming) void refresh();
+    });
   };
 
   const more = el('button', 'card-a');
@@ -231,6 +238,22 @@ function pendingCardOf(u) {
   return card;
 }
 
+// 只响应当前可见的恢复按钮。切回前台、存储报错本身都不能中断播放或丢弃草稿。
+async function reloadLibrary(event) {
+  const trigger = event.currentTarget;
+  const visible = () => !document.hidden && trigger.isConnected && !trigger.closest('[hidden]') && !sheetOpen();
+  if (!visible() || trigger.disabled) return;
+  if (importing() || renaming) { toast('请先完成导入或重命名'); return; }
+  if (workbench?.busy) { toast('请先暂停工作台播放或等待任务完成'); return; }
+  if (workbench?.hasResults) {
+    const ok = await openConfirm('重新加载页面',
+      '工作台中的临时音频和转录结果将丢失，请先下载需要保留的文件。', { ok: '重新加载' });
+    if (!ok || !visible()) return;
+  }
+  trigger.disabled = true;
+  location.reload();
+}
+
 /** 空状态 / 出错状态; 两者都给一个能马上点的出口. */
 function paintBlank() {
   const box = dom.blank;
@@ -238,8 +261,15 @@ function paintBlank() {
   if (listErr) {
     const ic = el('span', 'blank-ic');
     ic.append(icon('i-info'));
-    box.append(ic, el('b', null, '媒体库加载失败'), el('p', null, listErr));
-    box.append(buttonBar(button('重试', { main: true, glyph: 'i-refresh', onPick: refresh })));
+    const { error, repeatedTimeout } = listErr;
+    const disconnected = error?.code === 'STORE_CONNECTION_LOST';
+    box.append(ic, el('b', null, '媒体库加载失败'), el('p', null, errorMessage(error, '无法读取本地数据，请重试')));
+    box.append(buttonBar(
+      !disconnected && button('重试', { main: true, glyph: 'i-refresh', onPick: refresh }),
+      (disconnected || repeatedTimeout) && button('重新加载页面', {
+        main: disconnected, glyph: 'i-refresh', onPick: reloadLibrary,
+      }),
+    ));
   } else if (query) {
     const ic = el('span', 'blank-ic');
     ic.append(icon('i-search'));
@@ -280,7 +310,8 @@ function render() {
   }
   paintList(entries);
 
-  if (!rows.length && !pending.length) paintBlank();
+  // 失败的导入卡片会留在列表中，不能一直挡住恢复入口。
+  if (!rows.length && (listErr ? !importing() && !renaming : !pending.length)) paintBlank();
   else dom.blank.hidden = true;
 }
 
@@ -292,11 +323,13 @@ async function refresh() {
     const next = await listTracks();
     if (version !== refreshVersion) return;
     tracks = next;
-    listErr = '';
-  } catch (err) {
+    listErr = null;
+  } catch (error) {
     if (version !== refreshVersion) return;
+    const repeatedTimeout = error?.name === 'StoreBusyError' && listErr?.error?.name === 'StoreBusyError';
+    listErr = { error, repeatedTimeout };
+    if (renaming) return;   // 编辑结束后再读一次
     tracks = [];
-    listErr = errorMessage(err, '无法读取本地数据，请重试');
   }
   render();
   missingFilesRow?.setValue(missingCountLabel());
@@ -352,6 +385,7 @@ async function runImport(files, lang) {
       u.err = errorMessage(err, '无法保存文件，请重试');
       render();
       toast('导入失败：' + u.err);
+      if (err?.code === 'STORE_CONNECTION_LOST' && listErr?.error?.code !== err.code) await refresh();
     }
   }
 }
@@ -937,7 +971,7 @@ function boot() {
     : hash === 'workbench' ? 'viewWorkbench' : hash === 'favorites' ? 'viewFavorites' : 'viewHome';
   go(start);
   refresh().then(() => {
-    if (hash === 'restore') {
+    if (hash === 'restore' && !listErr) {
       openFileRepair(tracks, { imported: true, onUpdate: refresh,
         onClose: () => { refresh(); paintSettings(); } });
     }
