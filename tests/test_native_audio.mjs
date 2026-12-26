@@ -726,3 +726,390 @@ test('MP4 video transfers only its lossless audio track and unsupported remux fa
   assert.deepEqual(Buffer.concat(h.chunks), fragmented);
   assert.equal(h.calls.filter(([name]) => name === 'begin').at(-1)[1].extension, 'mp4');
 });
+
+test('iOS can restore a paused position before the first frame without playing from zero', async (t) => {
+  const h = harness(t, {}, { video: true });
+  h.w.LinguaNative = { platform: 'ios' };
+  Object.defineProperty(h.video, 'readyState', { configurable: true, value: 1 });
+  let starts = 0;
+  h.video.addEventListener('play', () => starts++);
+  await h.attach(); await flush();
+  h.audio.currentTime = 42; await flush();
+  Object.defineProperty(h.video, 'readyState', { configurable: true, value: 2 });
+  h.video.dispatchEvent(new h.w.Event('loadeddata')); await flush();
+  assert.deepEqual(h.seeks, [42]);
+  assert.equal(starts, 0);
+  assert.equal(h.audio.paused, true);
+});
+
+test('iOS paused inline seek never plays the silent video while decoding the target', async (t) => {
+  const h = harness(t, {}, { video: true });
+  await h.attach(); await flush();
+  const { point, commands } = setupSeekBar(h);
+  const play = h.video.play, starts = [];
+  h.video.play = () => {
+    starts.push({ nativePaused: h.audio.paused, videoSeeking: h.video.seeking, at: h.video.currentTime });
+    return play();
+  };
+  await point('pointerdown', 5);
+  await point('pointermove', 12);
+  await point('pointerup', 28);
+  assert.deepEqual(commands(), [['seek', 28]]);
+  assert.equal(h.audio.paused, true);
+  assert.equal(h.video.paused, true);
+  assert.deepEqual(h.seeks, [28]);
+  assert.deepEqual(starts, [], 'checking only the final paused flag misses play followed by pause');
+});
+
+test('iOS waiting and seeked from one native snapshot cause only one explicit visual alignment', async (t) => {
+  const h = harness(t, {}, { video: true });
+  await h.attach(); await h.audio.play(); await flush();
+  const { point, commands } = setupSeekBar(h);
+  const command = h.bridge.command;
+  h.bridge.command = async (args) => {
+    const state = await command(args);
+    if (args.action === 'seek') state.seeking = h.state().seeking = true;
+    return state;
+  };
+  await point('pointerdown', 10);
+  await point('pointerup', 20);
+  assert.deepEqual(commands(), [['seek', 20]]);
+  assert.deepEqual(h.seeks, []);
+  // AVPlayer finished positioning but is still waiting for output to start.
+  h.emit({ position: 20, seeking: false, waiting: true });
+  // Advance the native clock before the simulated WebKit seeked microtask runs.
+  h.advance(150);
+  h.emit({ position: 20.15, waiting: false });
+  await flush();
+  assert.equal(h.audio.paused, false);
+  assert.equal(h.video.paused, false);
+  assert.equal(h.seeks.length, 1, 'one release must not seek the video twice: ' + JSON.stringify(h.seeks));
+  assert.ok(Math.abs(h.seeks[0] - 20.15) < 0.001, 'align after waiting to the latest native position: ' + h.seeks[0]);
+});
+
+// Model the compositor separately from the media clock. An HTML seek can
+// finish without having delivered a frame for the screen yet.
+async function inlineVideo(t, platform = 'ios') {
+  const h = harness(t, {}, { video: true });
+  const { w, video } = h;
+  w.LinguaNative = { platform };
+  w.document.body.append(video);
+  await h.attach(); await flush();
+  const paints = [], frames = new Map(), captures = [], starts = [];
+  let id = 0;
+  w.requestAnimationFrame = (fn) => paints.push(fn);
+  w.HTMLCanvasElement.prototype.getContext = () => ({
+    drawImage(source) { captures.push([source.currentTime, source.paused]); },
+    getImageData() { return { data: [0, 0, 0, 255] }; },
+  });
+  video.requestVideoFrameCallback = (fn) => { frames.set(++id, fn); return id; };
+  video.cancelVideoFrameCallback = (key) => frames.delete(key);
+  const play = video.play;
+  video.play = () => { starts.push([video.currentTime, video.seeking]); return play(); };
+  return Object.assign(h, {
+    captures, frames, starts,
+    cover: () => w.document.querySelector('.video-seek-frame'),
+    paint(count = 2) {
+      for (let i = 0; i < count; i++) paints.splice(0).forEach((fn) => fn());
+    },
+    present(mediaTime) {
+      for (const [key, fn] of [...frames]) { frames.delete(key); fn(0, { mediaTime }); }
+    },
+  });
+}
+
+test('inline iOS holds the paused picture until the new video frame is presented', async (t) => {
+  const h = await inlineVideo(t);
+  await h.audio.play(); await flush();
+  h.frame(5); h.starts.length = 0;
+  const { point } = setupSeekBar(h);
+  await point('pointerdown', 5); await point('pointermove', 12); await point('pointercancel', 12);
+  h.paint(5);
+  assert.deepEqual(h.captures, []);
+  assert.equal(h.video.paused, false);
+  await point('pointerdown', 5); await point('pointerup', 30);
+  h.paint();
+  assert.deepEqual(h.captures, [[5, true]]);
+  const cover = h.cover();
+  assert.ok(cover);
+  assert.ok(h.video.parentElement.classList.contains('has-video-seek-frame'),
+    'the previous frame is composited before the decoder seek starts');
+  assert.deepEqual(h.seeks, [], 'paint the cover before moving the decoder');
+  await h.audio.play();
+  assert.deepEqual(h.starts, [], 'a play gesture cannot bypass the hold');
+  h.paint(3);
+  assert.equal(h.video.seeking, true);
+  assert.deepEqual(h.starts, []);
+  await flush();
+  assert.deepEqual(h.starts, [[30, false]]);
+  h.present(5.6); h.paint();
+  assert.equal(h.cover(), cover, 'seeked and a late old frame are insufficient');
+  h.present(29.98); h.paint();
+  assert.equal(h.cover(), null);
+  assert.deepEqual(h.seeks, [30]);
+  assert.equal(h.frames.size, 0);
+});
+
+test('iOS resume after a paused seek uses the latest native position under a cover', async (t) => {
+  const h = await inlineVideo(t);
+  h.audio.currentTime = 20; await flush(); h.paint(5);
+  h.present(20); h.paint(3); await flush();
+  const before = h.seeks.length;
+  const command = h.bridge.command;
+  h.bridge.command = async (args) => {
+    const state = await command(args);
+    if (args.action === 'play') state.waiting = h.state().waiting = true;
+    return state;
+  };
+  await h.audio.play(); await flush();
+  h.emit({ position: 20.18, waiting: false, paused: false });
+  assert.equal(h.seeks.length, before + 1);
+  assert.ok(Math.abs(h.seeks.at(-1) - 20.18) < 0.001);
+  assert.ok(h.cover(), 'resume alignment keeps the parked frame above the decoder');
+  await flush(); h.present(20.18); h.paint(3);
+  assert.equal(h.cover(), null);
+  assert.equal(h.video.currentTime, 20.18);
+});
+
+test('iOS skips empty snapshots and unreadable canvases but keeps a real black frame', async (t) => {
+  const h = await inlineVideo(t);
+  let alpha = 0;
+  h.w.HTMLCanvasElement.prototype.getContext = () => ({
+    drawImage() {},
+    getImageData() {
+      if (alpha === null) throw new h.w.DOMException('Readback blocked', 'SecurityError');
+      return { data: [0, 0, 0, alpha] };
+    },
+  });
+  for (const [target, opacity] of [[10, 0], [20, null], [30, 255]]) {
+    alpha = opacity;
+    h.audio.currentTime = target; await flush(); h.paint();
+    assert.equal(!!h.cover(), opacity === 255);
+    h.paint(3); await flush(); h.present(target); h.paint();
+    assert.equal(h.cover(), null);
+    assert.equal(h.video.currentTime, target);
+    assert.equal(h.video.paused, true);
+  }
+  assert.deepEqual(h.seeks, [10, 20, 30]);
+  assert.deepEqual(h.starts, []);
+});
+
+test('rapid iOS seeks reuse the original picture and ignore obsolete callbacks and paints', async (t) => {
+  const h = await inlineVideo(t);
+  h.audio.currentTime = 10; await flush();
+  h.paint();
+  h.audio.currentTime = 20; await flush();
+  h.paint(3); await flush();
+  const cover = h.cover(), [late] = h.frames.values();
+  assert.ok(cover);
+  h.audio.currentTime = 30; await flush();
+  late(0, { mediaTime: 20 }); h.paint();
+  assert.equal(h.cover(), cover);
+  h.present(30);
+  h.audio.currentTime = 40; await flush();
+  h.paint();
+  assert.equal(h.cover(), cover, 'an older reveal cannot uncover a newer seek');
+  assert.deepEqual(h.captures, [[0, true]]);
+  h.present(40); h.paint();
+  assert.equal(h.cover(), null);
+  assert.deepEqual(h.seeks, [20, 30, 40]);
+  // The last paused frame was confirmed. Protect the next pair of seeks
+  // even if the second release comes during the first WebKit seek.
+  h.audio.currentTime = 50; await flush(); h.paint(5);
+  h.audio.currentTime = 60; await flush();
+  assert.deepEqual(h.captures, [[0, true], [40, true]]);
+  h.present(50); h.paint();
+  assert.ok(h.cover());
+  h.present(60); h.paint();
+  assert.equal(h.cover(), null);
+  assert.equal(h.video.currentTime, 60);
+  assert.deepEqual(h.starts, []);
+});
+
+test('a later iOS target can replace a slow visual seek before its seeked event', async (t) => {
+  const h = await inlineVideo(t);
+  h.audio.currentTime = 10; await flush(); h.paint(5);
+  const cover = h.cover();
+  assert.equal(h.video.seeking, true);
+  h.audio.currentTime = 30;
+  // Deliver the new AVPlayer position before WebKit completes the old one.
+  h.emit({ position: 30, seeking: false, revision: h.audio._revision });
+  assert.deepEqual(h.seeks, [10, 30], 'do not wait behind an obsolete seek');
+  h.present(10); h.paint();
+  assert.equal(h.cover(), cover);
+  await flush(); h.present(30); h.paint();
+  assert.equal(h.cover(), null);
+  assert.deepEqual(h.seeks, [10, 30]);
+  assert.deepEqual(h.starts, []);
+});
+
+test('a missing paused frame callback cannot strand the cover or expose a stale snapshot', async (t) => {
+  const h = await inlineVideo(t);
+  let timeout;
+  h.w.setTimeout = (fn) => { timeout = fn; return 1; };
+  h.audio.currentTime = 20; await flush(); h.paint(5);
+  assert.equal(timeout, undefined, 'never start the fallback before seeked');
+  await flush();
+  assert.ok(h.cover());
+  timeout(); h.paint();
+  assert.equal(h.cover(), null);
+  assert.equal(h.frames.size, 0);
+  h.audio.currentTime = 30; await flush(); h.paint();
+  h.audio.currentTime = 40; await flush(); h.paint(3); await flush();
+  assert.deepEqual(h.seeks, [20, 40]);
+  assert.equal(h.captures.length, 1, 'drawImage may still return the pre-seek frame');
+  h.present(40); h.paint();
+  assert.deepEqual(h.starts, []);
+});
+
+test('iOS disables redundant WebKit audio tracks once available and leaves AVPlayer volume alone', async (t) => {
+  for (const platform of ['ios', 'android']) {
+    const h = await inlineVideo(t, platform);
+    const tracks = [];
+    Object.defineProperty(h.video, 'audioTracks', { value: tracks });
+    h.video.dispatchEvent(new h.w.Event('loadedmetadata'));
+    tracks.push({ enabled: true }, { enabled: false }, { enabled: true });
+    h.video.dispatchEvent(new h.w.Event('loadeddata'));
+    assert.deepEqual(tracks.map((track) => track.enabled), [platform !== 'ios', false, platform !== 'ios']);
+    assert.equal(h.video.muted, true);
+    assert.equal(h.audio.muted, false);
+    assert.equal(h.audio.volume, 1);
+  }
+});
+
+test('inline iOS waits for native playback instead of starting, pausing and restarting the decoder', async (t) => {
+  const h = await inlineVideo(t);
+  const command = h.bridge.command;
+  h.bridge.command = async (args) => {
+    const state = await command(args);
+    if (args.action === 'play') state.waiting = h.state().waiting = true;
+    return state;
+  };
+  await h.audio.play(); await flush();
+  assert.deepEqual(h.starts, []);
+  h.emit({ waiting: false, position: 0.05 });
+  assert.deepEqual(h.starts, [[0, false]]);
+  h.audio.pause(); await flush();
+  await h.audio.play(); await flush();
+  h.audio.pause(); await flush();
+  h.emit({ waiting: false });
+  assert.equal(h.video.paused, true);
+  assert.equal(h.starts.length, 1, 'a pause during startup cancels the pending resume');
+});
+
+test('inline iOS ignores transient drift while a newly positioned decoder starts', async (t) => {
+  const h = await inlineVideo(t);
+  await h.audio.play(); await flush();
+  h.audio.currentTime = 20; await flush(); h.paint(5); await flush();
+  h.present(20); h.paint();
+  h.advance(100); h.emit({ position: 20.18 });
+  assert.equal(h.video.playbackRate, 1, 'the first update can arrive before the video clock advances');
+  h.advance(1600); h.frame(21.6); h.emit({ position: 21.7 });
+  assert.equal(h.video.playbackRate, 1, 'do not flush the decoder for a small startup offset');
+  h.frame(22); h.emit({ position: 22.3 });
+  assert.ok(h.video.playbackRate > 1 && h.video.playbackRate <= 1.05);
+  assert.deepEqual(h.seeks, [20]);
+});
+
+test('iOS corrects drift without continually resetting the decoder rate', async (t) => {
+  const h = await inlineVideo(t);
+  await h.audio.play(); await flush();
+  h.frame(1); h.emit({ position: 1.3 });
+  const rate = h.video.playbackRate;
+  assert.ok(rate > 1 && rate <= 1.05);
+  for (const delta of [0.25, 0.21, 0.12, 0.06]) {
+    h.frame(1.3 - delta); h.emit({ position: 1.3 });
+    assert.equal(h.video.playbackRate, rate);
+    assert.equal(h.audio.playbackRate, 1);
+  }
+  h.frame(1.31); h.emit({ position: 1.3 });
+  assert.equal(h.video.playbackRate, 1);
+  h.frame(1.45); h.emit({ position: 1.3 });
+  assert.ok(h.video.playbackRate < 1 && h.video.playbackRate >= 0.95);
+  assert.deepEqual(h.seeks, []);
+});
+
+test('iOS leaves the visual rate alone at pause and applies the latest rate on resume', async (t) => {
+  const h = await inlineVideo(t);
+  await h.audio.play(); await flush();
+  h.frame(1); h.emit({ position: 1.3 });
+  const corrected = h.video.playbackRate;
+  assert.ok(corrected > 1);
+  h.audio.pause(); await flush();
+  assert.equal(h.video.playbackRate, corrected);
+  h.audio.currentTime = 20; h.audio.playbackRate = 1.5; await flush();
+  h.paint(5); await flush(); h.present(20); h.paint();
+  assert.equal(h.video.playbackRate, corrected, 'a rate write can disturb the parked picture');
+  await h.audio.play(); await flush();
+  assert.equal(h.video.playbackRate, 1.5);
+  assert.equal(h.audio.playbackRate, 1.5);
+});
+
+test('a connected Android video still decodes during a paused seek without an inline cover', async (t) => {
+  const h = await inlineVideo(t, 'android');
+  h.audio.currentTime = 30; await flush(); h.paint(6);
+  assert.deepEqual(h.captures, []);
+  assert.deepEqual(h.starts, [[30, true]]);
+  assert.equal(h.video.paused, true);
+  assert.equal(h.audio.paused, true);
+});
+
+test('inline seek handles a frame before seeked, a missing callback API and failed capture', async (t) => {
+  const h = await inlineVideo(t);
+  h.audio.currentTime = 12; await flush(); h.paint(5);
+  h.present(12); h.paint();
+  assert.ok(h.cover(), 'still seeking even though the target frame has arrived');
+  await flush(); h.paint();
+  assert.equal(h.cover(), null);
+  await h.audio.play(); await flush();
+  h.video.requestVideoFrameCallback = undefined;
+  h.audio.currentTime = 24; await flush(); h.paint(5);
+  assert.ok(h.cover());
+  h.audio.pause(); await flush(); h.paint();
+  assert.equal(h.cover(), null);
+  assert.equal(h.video.paused, true);
+  await h.audio.play(); await flush();
+  h.w.HTMLCanvasElement.prototype.getContext = () => { throw Error('No canvas'); };
+  h.audio.currentTime = 36; await flush(); h.paint(5); await flush();
+  assert.deepEqual(h.seeks, [12, 24, 36]);
+  assert.equal(h.video.paused, false);
+  assert.equal(h.cover(), null);
+});
+
+test('video PiP, background, errors, source change and release retire inline frame work', async (t) => {
+  const h = await inlineVideo(t);
+  const active = (value) => h.w.dispatchEvent(new h.w.CustomEvent('native-app-state', { detail: { active: value } }));
+  const pip = (mode) => {
+    h.video.webkitPresentationMode = mode;
+    h.video.dispatchEvent(new h.w.Event('webkitpresentationmodechanged'));
+  };
+  await h.audio.play(); await flush();
+  h.audio.currentTime = 10; await flush(); h.paint();
+  assert.ok(h.cover());
+  pip('picture-in-picture'); await flush();
+  assert.equal(h.cover(), null);
+  h.audio.currentTime = 20; await flush(); h.paint(5);
+  assert.equal(h.captures.length, 1);
+  pip('inline');
+  h.audio.currentTime = 30; await flush(); h.paint(5); await flush();
+  assert.ok(h.cover());
+  active(false);
+  assert.equal(h.cover(), null);
+  assert.equal(h.frames.size, 0);
+  active(true); await flush();
+  h.audio.currentTime = 40; await flush(); h.paint();
+  assert.ok(h.cover());
+  h.video.dispatchEvent(new h.w.Event('error'));
+  assert.equal(h.cover(), null);
+  h.audio.currentTime = 50; await flush(); h.paint();
+  assert.ok(h.cover());
+  await h.attach(); h.paint(6);
+  assert.equal(h.cover(), null);
+  await h.audio.play(); await flush();
+  h.audio.currentTime = 60; await flush(); h.paint(5); await flush();
+  assert.ok(h.cover());
+  await h.audio.release(); h.paint(6);
+  assert.equal(h.frames.size, 0);
+  assert.equal(h.cover(), null);
+  assert.equal(h.video.paused, true);
+});

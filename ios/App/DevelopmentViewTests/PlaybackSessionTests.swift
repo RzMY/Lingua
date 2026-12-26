@@ -196,6 +196,31 @@ final class PlaybackInterruptionTests: XCTestCase {
         }
     }
 
+    func testPauseAndReplaceSeekDuringStartupKeepTheLastTarget() async throws {
+        try await prepare()
+        try await command("play")
+        try await command("seek", ["position": 4.0])
+        try await command("pause")
+        try await command("seek", ["position": 2.25])
+        let deadline = ProcessInfo.processInfo.systemUptime + 5
+        var state = try await call(audio.state)
+        while state["seeking"] as? Bool == true {
+            guard ProcessInfo.processInfo.systemUptime < deadline else { return XCTFail("Seek did not settle") }
+            try await Task.sleep(nanoseconds: 20_000_000)
+            state = try await call(audio.state)
+        }
+        XCTAssertEqual(try XCTUnwrap(state["position"] as? Double), 2.25, accuracy: 0.01)
+        try await command("play")
+        interrupt(.began)
+        interrupt(.ended)
+        try await Task.sleep(nanoseconds: 200_000_000)
+        state = try await call(audio.state)
+        XCTAssertEqual(state["paused"] as? Bool, true)
+        XCTAssertEqual(state["waiting"] as? Bool, false)
+        XCTAssertEqual(audio.player?.rate, 0)
+        XCTAssertEqual(try XCTUnwrap(state["position"] as? Double), 2.25, accuracy: 0.1)
+    }
+
     func testLateAndDuplicateEndsCannotPauseNewPlayback() async throws {
         try await prepare()
         interrupt(.began) // The word card has already paused the lesson.

@@ -1,5 +1,5 @@
 /** Real-media regression, in an isolated browser context with mocked subtitle analysis.
- * node tests/check_video_player.cjs [playwright-module] [base-url] /path/to/30-second.mp4
+ * node tests/check_video_player.cjs [playwright-module] [base-url] /path/to/video.mp4
  * Serve web/ first. Fixture needs a video track and duration >= 20 seconds.
  */
 const assert = require('node:assert/strict');
@@ -57,6 +57,8 @@ const fixture = process.argv[4];
       buffer: Buffer.from('1\n00:00:00,000 --> 00:00:04,000\nWelcome to the video lesson.\n') });
     await page.getByRole('button', { name: '开始分析', exact: true }).click();
     await page.waitForFunction(() => document.querySelector('.app.has-video') && document.querySelector('#video').readyState >= 2);
+    const duration = await page.locator('#video').evaluate((video) => video.duration);
+    assert.ok(Number.isFinite(duration) && duration >= 20, 'Fixture must be at least 20 seconds long');
     const trackId = new URL(page.url()).searchParams.get('track');
     await page.goto(base + '/player.html?track=' + trackId + '&debug');
     await page.waitForFunction(() => window.LT?.track && document.querySelector('.app.has-video'));
@@ -341,8 +343,10 @@ const fixture = process.argv[4];
     assert.match(await page.locator('#video').evaluate((el) => el.style.filter), /brightness\(0\.7/);
     await swipe(.8, .18, .8, .38);
     assert.ok(Math.abs(await page.locator('#video').evaluate((el) => el.volume) - .7) < .03);
+    // Horizontal scrubbing spans the actual clip, capped at two minutes.
+    const target = 13 + .2 * Math.min(120, duration);
     await swipe(.3, .18, .5, .18);
-    await page.waitForFunction(() => Math.abs(document.querySelector('#video').currentTime - 19) < .2);
+    await page.waitForFunction((time) => Math.abs(document.querySelector('#video').currentTime - time) < .2, target);
     await page.evaluate(() => { LT.engine.seek(9); document.querySelector('#video').playbackRate = 1.25; });
     await doubleTap(.5);
     const center = await point(.5);
@@ -613,7 +617,7 @@ const fixture = process.argv[4];
       el.dispatchEvent(new PointerEvent('pointerdown', init));
       el.dispatchEvent(new PointerEvent('pointerup', init));
     }, seekTarget);
-    await page.waitForFunction(() => Math.abs(document.querySelector('#video').currentTime - 15) < .3);
+    await page.waitForFunction((time) => Math.abs(document.querySelector('#video').currentTime - time) < .3, duration / 2);
     await page.screenshot({ path: path.join(shots, 'forced-landscape.png') });
     await page.locator('#btnToolRotate').click();
     await page.waitForFunction(() => !document.body.classList.contains('video-rotated'));

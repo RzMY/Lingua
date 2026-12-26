@@ -23,6 +23,7 @@
 .has-video .playback-content { grid-template-rows: auto minmax(0, 1fr); }
 .video-stage {
   position: relative;
+  isolation: isolate;
   width: 100%;
   aspect-ratio: 16 / 9;
   max-height: 34vh;
@@ -31,8 +32,18 @@
   overflow: hidden;
   background: #000;
 }
-.video-stage video { touch-action: none; user-select: none; -webkit-user-select: none; display: block; width: 100%; height: 100%; object-fit: var(--video-fit); }
-.is-audio-pip #video { visibility: hidden; }
+.video-stage video { position: relative; z-index: 0; touch-action: none; user-select: none; -webkit-user-select: none; display: block; width: 100%; height: 100%; object-fit: var(--video-fit); }
+.video-seek-frame {
+  position: absolute;
+  z-index: 1;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: var(--video-fit);
+  pointer-events: none;
+}
+.video-stage.has-video-seek-frame video { visibility: hidden; }
+.is-audio-pip #video, .is-audio-pip .video-seek-frame { visibility: hidden; }
 .is-audio-pip .video-pip-note { pointer-events: auto; }
 .tool[hidden] { display: none !important; }
 .video-status { position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%); padding: 8px 14px; border-radius: 14px; background: var(--sheet); color: var(--ink); pointer-events: none; }

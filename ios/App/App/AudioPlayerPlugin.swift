@@ -105,6 +105,7 @@ final class AudioPlayerPlugin: CAPPlugin, CAPBridgedPlugin {
     private var desiredRate: Float = 1
     private var desiredPlaying = false, ended = false, interrupted = false, resumeAfterInterruption = false
     private var pendingStart: Double?
+    private var startObserver: Any?
     private var seeks = PlaybackSeeks()
     private var loopStart: Double?, loopEnd: Double?, repeatAll = false
     private var readyCall: CAPPluginCall?, readyTimeout: DispatchWorkItem?
@@ -274,7 +275,7 @@ final class AudioPlayerPlugin: CAPPlugin, CAPBridgedPlugin {
         ]
         self.timeObserver = player.addPeriodicTimeObserver(forInterval: CMTime(seconds: 0.1, preferredTimescale: 600), queue: .main) { [weak self] _ in
             guard let self = self, self.player === player else { return }
-            if let start = self.pendingStart, self.position > start { self.pendingStart = nil }
+            if let start = self.pendingStart, self.position > start { self.clearPendingStart() }
             if self.desiredPlaying, !self.interrupted, self.seeks.target == nil, let start = self.loopStart, let end = self.loopEnd,
                self.position >= end || self.position < start - 0.2 {
                 self.seek(start); return
@@ -377,12 +378,31 @@ final class AudioPlayerPlugin: CAPPlugin, CAPBridgedPlugin {
         else if seeks.target == nil, let player = player { startPlayer(player) }
         publish("play")
     }
+    private func clearPendingStart() {
+        if let observer = startObserver { player?.removeTimeObserver(observer) }
+        startObserver = nil
+        pendingStart = nil
+    }
     private func startPlayer(_ player: AVPlayer) {
-        if player.timeControlStatus != .playing { pendingStart = position }
+        if player.timeControlStatus != .playing {
+            clearPendingStart()
+            let start = position
+            pendingStart = start
+            // Publish actual clock movement before the next 100 ms progress tick.
+            // A boundary follows the media clock even if output is still buffering.
+            let firstTick = CMTime(seconds: start + 0.01 * Double(desiredRate), preferredTimescale: 600)
+            startObserver = player.addBoundaryTimeObserver(forTimes: [NSValue(time: firstTick)], queue: .main) { [weak self, weak player] in
+                guard let self = self, let player = player, self.player === player,
+                      self.pendingStart == start, self.seeks.target == nil, self.position > start else { return }
+                self.clearPendingStart()
+                self.publish()
+            }
+        }
         player.playImmediately(atRate: desiredRate)
     }
     private func pause() {
         desiredPlaying = false; resumeAfterInterruption = false
+        clearPendingStart()
         player?.pause(); publish("pause")
     }
     private func seekFromControl(_ value: Double) {
@@ -393,7 +413,7 @@ final class AudioPlayerPlugin: CAPPlugin, CAPBridgedPlugin {
     }
     private func seek(_ value: Double) {
         guard value.isFinite, let player = player else { return }
-        ended = false; pendingStart = nil
+        ended = false; clearPendingStart()
         if let request = seeks.enqueue(max(0, min(value, duration))) {
             // Hold audio between targets without changing the user's play/pause intent.
             player.pause()
@@ -442,7 +462,7 @@ final class AudioPlayerPlugin: CAPPlugin, CAPBridgedPlugin {
         notifications.append(center.addObserver(forName: .AVPlayerItemDidPlayToEndTime, object: item, queue: .main) { [weak self] _ in
             guard let self = self, self.player?.currentItem === item, self.seeks.target == nil else { return }
             if self.repeatAll || self.loopStart != nil { self.seek(self.loopStart ?? 0) }
-            else { self.desiredPlaying = false; self.ended = true; self.publish("ended") }
+            else { self.clearPendingStart(); self.desiredPlaying = false; self.ended = true; self.publish("ended") }
         })
         notifications.append(center.addObserver(forName: .AVPlayerItemFailedToPlayToEndTime, object: item, queue: .main) { [weak self] _ in
             guard let self = self, self.player?.currentItem === item else { return }
@@ -460,6 +480,7 @@ final class AudioPlayerPlugin: CAPPlugin, CAPBridgedPlugin {
             switch type {
             case .began:
                 self.resumeAfterInterruption = self.desiredPlaying; self.interrupted = true
+                self.clearPendingStart()
                 self.player?.pause(); self.publish("pause")
             case .ended:
                 // An orphaned/duplicate end must never stop a newer play command.
@@ -536,6 +557,7 @@ final class AudioPlayerPlugin: CAPPlugin, CAPBridgedPlugin {
             $0.0.isEnabled = false
         }
         remoteTargets = []
+        clearPendingStart()
         if let observer = timeObserver { player?.removeTimeObserver(observer) }; timeObserver = nil
         let hadPlayer = player != nil
         player?.pause(); player?.replaceCurrentItem(with: nil); player = nil
@@ -543,7 +565,7 @@ final class AudioPlayerPlugin: CAPPlugin, CAPBridgedPlugin {
         if let file = file { try? FileManager.default.removeItem(at: file) }; file = nil
         if hadPlayer { MPNowPlayingInfoCenter.default().nowPlayingInfo = nil }
         desiredPlaying = false; ended = false; interrupted = false; resumeAfterInterruption = false
-        pendingStart = nil; lastNowPlaying = nil
+        lastNowPlaying = nil
         seeks = PlaybackSeeks(); loopStart = nil; loopEnd = nil; repeatAll = false
     }
     private func cleanup() {
