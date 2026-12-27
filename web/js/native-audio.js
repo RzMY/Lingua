@@ -29,7 +29,7 @@ export class NativeAudio extends EventTarget {
     document.addEventListener('visibilitychange', () => this._visibilityChanged());
     window.addEventListener('pagehide', (event) => {
       // Library-backed sessions can reopen the file instead of pinning it across history entries.
-      if (this._blob && event.persisted !== false) {
+      if (this._record && event.persisted !== false) {
         this._detached = { record: this._record, blob: reloadSource ? null : this._blob,
           position: this.currentTime, rate: this._rate, loop: this._loop };
       }
@@ -43,6 +43,8 @@ export class NativeAudio extends EventTarget {
     const saved = this._detached;
     let generation = this._generation;
     try {
+      // Re-read the manifest on every history restore. A file may have been
+      // replaced or evicted while this document was frozen.
       const blob = saved.blob || await reloadSource(saved.record);
       if (generation !== this._generation) return;
       if (!blob) throw new Error('原媒体文件已移除，请重新选择');
@@ -130,15 +132,16 @@ export class NativeAudio extends EventTarget {
     });
     this._queue = task; return task;
   }
-  async attach(blob, record = {}) {
+  async attach(blob, record = {}, onStage) {
     const generation = ++this._generation;
     this._detached = null;
     this._sourceAbort?.abort();
     const controller = this._sourceAbort = new AbortController();
     const old = this.src; this.src = ''; this.readyState = 0;
     if (old) await this.bridge.release({ session: old });
-    if (generation !== this._generation) return;
-    this._blob = blob; this._record = record;
+    if (generation !== this._generation) throw new DOMException('Audio changed', 'AbortError');
+    const shared = !!blob?.cacheKey && typeof blob.chunks === 'function';
+    this._blob = shared ? null : blob; this._record = record;
     this.src = randomId(); this._revision = 0; this._serial = 0;
     this._queue = Promise.resolve(); this.readyState = 0; this.paused = true; this.ended = false; this.error = null;
     this._position = 0; this._rate = 1; this._waiting = false; this.seeking = false;
@@ -147,29 +150,73 @@ export class NativeAudio extends EventTarget {
     const current = () => { if (generation !== this._generation) throw new DOMException('Audio changed', 'AbortError'); };
     this._emit('loadstart');
     try {
-      const source = await this._playbackSource(blob, record, controller.signal); current();
-      await this.bridge.begin({ session, size: source.blob.size, title: record.title || 'Lingua',
-        extension: source.extension });
-      // Encode the next bounded chunk while the bridge writes the current one.
-      // Keep writes ordered and retain at most two chunks, even for large files.
-      let next = source.blob.size ? base64(source.blob.slice(0, CHUNK)) : null;
-      for (let offset = 0; offset < source.blob.size; offset += CHUNK) {
-        current();
-        const data = await next; current();
-        next = offset + CHUNK < source.blob.size ? base64(source.blob.slice(offset + CHUNK, offset + CHUNK * 2)) : null;
-        // A bridge failure can leave this read unconsumed; still observe its rejection.
-        next?.catch(() => {});
-        await this.bridge.append({ session, offset, data });
+      if (shared) {
+        await this._stageVideo(blob, record, session, controller.signal, onStage);
+      } else {
+        const source = await this._playbackSource(blob, record, controller.signal); current();
+        await this.bridge.begin({ session, size: source.blob.size, title: record.title || 'Lingua',
+          extension: source.extension });
+        // Encode the next bounded chunk while the bridge writes the current one.
+        // Keep writes ordered and retain at most two chunks, even for large files.
+        let next = source.blob.size ? base64(source.blob.slice(0, CHUNK)) : null;
+        for (let offset = 0; offset < source.blob.size; offset += CHUNK) {
+          current();
+          const data = await next; current();
+          next = offset + CHUNK < source.blob.size ? base64(source.blob.slice(offset + CHUNK, offset + CHUNK * 2)) : null;
+          // A bridge failure can leave this read unconsumed; still observe its rejection.
+          next?.catch(() => {});
+          await this.bridge.append({ session, offset, data });
+        }
       }
       current(); const state = await this.bridge.prepare({ session }); current();
       this._accept(state);
       if (playbackFailed(this.error)) throw this.error;
+      if (shared) this._setCachedVideo(state.path);
       this._emit('loadedmetadata'); this._emit('canplay');
     } catch (error) {
+      controller.abort();
       await this.bridge.release({ session }).catch(() => {});
-      if (generation === this._generation) { this.src = ''; this.readyState = 0; this.error = error; this._blob = null; }
+      current();
+      this.src = ''; this.readyState = 0; this.error = error; this._blob = null; this._record = null;
       throw error;
     }
+  }
+  async _stageVideo(source, record, session, signal, onStage) {
+    const { size, cacheKey } = source;
+    if (!Number.isSafeInteger(size) || size < 1 || !record.id) throw Error('视频清单无效，请检查原文件');
+    const extension = (record.audio?.name || 'video.mp4').split('.').pop();
+    const result = await this.bridge.begin({ session, size, cacheKey, track: record.id,
+      extension, title: record.title || 'Lingua' });
+    signal.throwIfAborted();
+    if (result?.hit) return;
+    let offset = 0;
+    const write = async (bytes) => {
+      const view = ArrayBuffer.isView(bytes)
+        ? new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength) : new Uint8Array(bytes);
+      for (let i = 0; i < view.length; i += CHUNK) {
+        signal.throwIfAborted();
+        const part = view.subarray(i, i + CHUNK);
+        const data = part.toBase64 ? part.toBase64() : await base64(new Blob([part]));
+        signal.throwIfAborted();
+        await this.bridge.append({ session, offset, data });
+        signal.throwIfAborted();
+        offset += part.length;
+        onStage?.(offset, size);
+      }
+    };
+    // Overlap at most one source read with one ordered write. Observe both
+    // failures even if the other side rejects first or the page is leaving.
+    let pending;
+    for await (const bytes of source.chunks(signal)) {
+      await pending;
+      signal.throwIfAborted();
+      pending = write(bytes);
+      pending.catch(() => {});
+    }
+    await pending;
+    if (offset !== size) throw Error('视频分块不完整，请检查原文件');
+    signal.throwIfAborted();
+    await source.verify?.();
   }
   async _playbackSource(blob, record) {
     return { blob, extension: (record.audio?.name || 'audio.m4a').split('.').pop() };

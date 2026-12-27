@@ -120,6 +120,7 @@ export function setupPlayer(ctx) {
   });
   audio.addEventListener('error', () => {
     if (!audio.src && !audio.nativeAudio) return;
+    if (!audio.src && ctx.onSourceError) { void ctx.onSourceError(audio.error); return; }
     toast(errorMessage(audio.error, '媒体加载失败，请检查文件格式或重新导入'));
   });
 

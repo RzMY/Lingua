@@ -28,7 +28,7 @@ import {
   inputField, inputRow, textField, buttonBar, button,
 } from './rows.js';
 import { stats, clearAll, wipeTrack, isDegraded, usage } from './store.js';
-import { el, icon, toast, fmtTime, fmtSize, dayKey, debounce } from './util.js';
+import { el, icon, toast, fmtTime, fmtSize, dayKey, debounce, randomId } from './util.js';
 import { enterView } from './motion.js';
 import { createKeyedList } from './keyed-list.js';
 import { nativeApp, nativeReady } from './native.js';
@@ -144,10 +144,11 @@ function panelOf(glyph, meta, title) {
   return { panel, top };
 }
 
-const openTrack = (id) => { location.href = 'player.html?track=' + encodeURIComponent(id); };
-const openSetup = (id) => {
-  location.href = 'player.html?track=' + encodeURIComponent(id) + '&setup=1';
-};
+// Bind a recovery action to the exact home document in the back/forward cache.
+const homeId = nativeApp()?.libraryRecovery ? randomId() : '';
+const playerUrl = (id) => 'player.html?track=' + encodeURIComponent(id) + (homeId ? '&home=' + homeId : '');
+const openTrack = (id) => { location.href = playerUrl(id); };
+const openSetup = (id) => { location.href = playerUrl(id) + '&setup=1'; };
 
 function cardOf(t) {
   let video = mediaKind(t.audio) === 'video';
@@ -264,11 +265,12 @@ function paintBlank() {
     const { error, repeatedTimeout } = listErr;
     const disconnected = error?.code === 'STORE_CONNECTION_LOST';
     box.append(ic, el('b', null, '媒体库加载失败'), el('p', null, errorMessage(error, '无法读取本地数据，请重试')));
+    listErr.reload = (disconnected || repeatedTimeout) && button('重新加载页面', {
+      main: disconnected, glyph: 'i-refresh', onPick: reloadLibrary,
+    });
     box.append(buttonBar(
       !disconnected && button('重试', { main: true, glyph: 'i-refresh', onPick: refresh }),
-      (disconnected || repeatedTimeout) && button('重新加载页面', {
-        main: disconnected, glyph: 'i-refresh', onPick: reloadLibrary,
-      }),
+      listErr.reload,
     ));
   } else if (query) {
     const ic = el('span', 'blank-ic');
@@ -961,6 +963,19 @@ async function dataPane() {
 
 /* ------------------------------------------------------------------ 启动 */
 
+async function returnToLibrary() {
+  // Consume even when the library is healthy. A stale intention must never
+  // authorize a later refresh. Reuse all existing visibility/work/draft guards.
+  if (!homeId) return refresh();
+  const request = nativeApp().libraryRecovery({ home: homeId, consume: true }).catch(() => null);
+  const refreshed = refresh();
+  const version = refreshVersion;
+  const [, intent] = await Promise.all([refreshed, request]);
+  if (intent?.reload && version === refreshVersion && listErr?.error?.code === 'STORE_CONNECTION_LOST') {
+    listErr.reload?.click();
+  }
+}
+
 function boot() {
   loadConfig();
   initSettings(() => {});
@@ -980,7 +995,7 @@ function boot() {
   addEventListener('visibilitychange', () => {
     if (!document.hidden) refresh();
   });
-  addEventListener('pageshow', (e) => { if (e.persisted) refresh(); });
+  addEventListener('pageshow', (e) => { if (e.persisted) void returnToLibrary(); });
   addEventListener('hashchange', () => go(location.hash === '#workbench' ? 'viewWorkbench'
     : location.hash === '#set' ? 'viewSet' : location.hash === '#favorites' ? 'viewFavorites' : 'viewHome'));
 }

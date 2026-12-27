@@ -40,7 +40,7 @@ import { createExplain, openSpeedSheet, openTrackSheet } from './ui.js';
 import { closeSheet, openSheet, sheetOpen } from './sheet.js';
 import { analyze } from './api.js';
 import { errorMessage } from './errors.js';
-import { audioBlob, flushPositions, getTrack, patchTrack, saveAnalysis, setDuration, setPosition,
+import { audioBlob, mediaSource, playbackError, flushPositions, getTrack, patchTrack, saveAnalysis, setDuration, setPosition,
   stagePosition, trackData, transcriptBlob, savePreparedTranscript, SUB_EXT, SUB_RE } from './library.js';
 import { plainTrack } from './subtitles.js';
 import { createTranslator } from './translate.js';
@@ -85,14 +85,14 @@ let delayedProgress = null;
 let player = null;
 let translator = null, sweepTimer = 0;
 let record = null;                 // 当前音频的库记录 (library.js)
-let objUrl = '';                   // 当前 <audio> 用的 blob URL, 换曲要 revoke
+let objUrl = '';                   // Web 媒体地址或原生会话标识，只有 attachWebMedia 管理自己的 Blob URL
 let videoReady = false;
 let videoPlayer = null;
 let audioPip = null;
 let setupOnBack = null;
 let editingSubtitle = false;
-let pageActive = true;
-window.addEventListener('pagehide', () => { pageActive = false; });
+let pageActive = true, pageEpoch = 0;
+window.addEventListener('pagehide', () => { pageActive = false; pageEpoch++; });
 window.addEventListener('pageshow', () => { pageActive = true; });
 
 function syncVideoLayout() {
@@ -355,19 +355,32 @@ function showSetup(onBack = null) {
 // ---------------------------------------------------------------- 载入曲目
 
 /** OPFS 文件引用或兼容格式的 Blob 直接挂到当前媒体元素, 共用字幕时间轴. */
+function videoSource(track, options) {
+  if (nativeApp()?.nativeMediaCache && /\.mp4$/i.test(track.audio?.name) && track.audio.size >= 64 * 1024 * 1024) {
+    return mediaSource(track.id, track.audio);
+  }
+  return audioBlob(track.id, options);
+}
+
 async function attachAudio(id) {
   dom.btnPlay.disabled = true;
   let previous = -1;
-  const blob = await audioBlob(id, { onMigration: (percent) => {
+  const options = { onMigration: (percent) => {
     if (percent !== previous) showState(`正在迁移本地媒体… ${percent}%`, '首次打开需要复制旧分块，请保持页面打开');
     previous = percent;
-  } });
+  } };
+  const source = audio.nativeAudio && mediaKind(record.audio) === 'video'
+    ? await videoSource(record, options) : await audioBlob(id, options);
   if (audio.nativeAudio) {
     showState('正在加载…');
-    if (blob) {
-      await audio.attach(blob, record);
+    if (source) {
+      await audio.attach(source, record, (written, total) => {
+        const percent = Math.floor(written / total * 100);
+        if (percent !== previous) showState(`正在准备本地视频… ${percent}%`, '首次打开需要建立缓存，请保持页面打开');
+        previous = percent;
+      });
       audio.playbackRate = settings.rate || 1;
-      objUrl = audio.src;
+      objUrl = audio.mediaUrl || audio.src;
     } else {
       await audio.release(); objUrl = '';
       record = { ...record, audio: { ...record.audio, missing: true } };
@@ -375,7 +388,7 @@ async function attachAudio(id) {
     clearState();
     updateFileState(); return;
   }
-  attachWebMedia(blob);
+  attachWebMedia(source);
 }
 
 function attachWebMedia(blob) {
@@ -409,7 +422,7 @@ function bindSourceLifecycle() {
       updateFileState();
     });
     audio.addEventListener('loadedmetadata', () => {
-      objUrl = audio.src;
+      objUrl = audio.mediaUrl || audio.src;
       if (track) track.audioUrl = objUrl;
       player.suspendProgress(false);
       updateFileState();
@@ -448,7 +461,7 @@ function bindSourceLifecycle() {
         engine.kick();
       }, { once: true });
     } catch (error) {
-      if (current === generation) toast(errorMessage(error, '恢复媒体失败，请刷新页面重试'));
+      if (current === generation) await showPlaybackError(error);
     }
   });
 }
@@ -506,12 +519,12 @@ async function load(id, forceSetup) {
   }
   if (isVideo && nativeApp()?.nativeVideoAudio) {
     const { NativeVideo } = await import('./native-video.js');
-    audio = new NativeVideo(nativeApp().audioPlayer, $('video'), (source) => audioBlob(source.id));
+    audio = new NativeVideo(nativeApp().audioPlayer, $('video'), videoSource);
   }
   engine.audio = audio;
   audio.addEventListener('play', stopWordPronunciation);
   audio.addEventListener('timeupdate', () => engine.backgroundTick());
-  player = setupPlayer({ audio, engine, dom, savePosition: setPosition, stagePosition });
+  player = setupPlayer({ audio, engine, dom, savePosition: setPosition, stagePosition, onSourceError: showPlaybackError });
   bindSourceLifecycle();
   if (isVideo) {
     videoPlayer = setupVideo({ app: dom.app, video: $('video'), media: audio, engine, toggle: () => player.toggle(),
@@ -1182,10 +1195,40 @@ async function boot() {
   if (document.fonts && document.fonts.ready) document.fonts.ready.then(() => relayout(true));
 }
 
-boot().catch((err) => {
-  console.error(err);
-  showState('播放器加载失败', errorMessage(err, '请刷新页面后重试'));
-});
+async function showPlaybackError(error) {
+  if (!pageActive || error?.name === 'AbortError' || error?.code === 'AUDIO_STALE') return;
+  const epoch = pageEpoch;
+  const query = new URLSearchParams(location.search);
+  const failure = await playbackError(error, record?.id || query.get('track'));
+  if (epoch !== pageEpoch) return;
+  console.error('Player load failed', error, failure);
+  if (track) dom.viewport.hidden = true;
+  dom.btnPlay.disabled = true;
+  showState('播放器加载失败', errorMessage(failure, '请稍后重试'));
+  if (failure?.code !== 'STORE_CONNECTION_LOST') {
+    dom.readerState.append(button('重试', { main: true, glyph: 'i-refresh', onPick: () => location.reload() }));
+    return;
+  }
+  const home = query.get('home');
+  const recover = home && history.length > 1 && nativeApp()?.libraryRecovery;
+  const action = button(recover ? '返回首页并重新加载' : '返回首页', {
+    main: true, glyph: 'i-refresh', onPick: async () => {
+      if (document.hidden || action.disabled) return;
+      action.disabled = true;
+      if (recover) {
+        try { await recover({ home }); }
+        catch { /* The home page still offers its own manual reload. */ }
+      }
+      action.disabled = false;
+      if (epoch !== pageEpoch || document.hidden) return;
+      if (history.length > 1) history.back();
+      else location.replace('index.html');
+    },
+  });
+  dom.readerState.append(action);
+}
+
+boot().catch(showPlaybackError);
 
 // 带 ?debug 时挂一个只读句柄, 方便在控制台里看内部状态 (高度表/游标/翻译进度)
 if (new URLSearchParams(location.search).has('debug')) {

@@ -1,4 +1,5 @@
 import AVFoundation
+import CryptoKit
 import MediaPlayer
 import Capacitor
 import WebKit
@@ -63,7 +64,11 @@ private final class PlaybackWriter {
                 call.reject("音频分块不完整"); return
             }
             do { try handle.write(contentsOf: data); self.writtenBytes += data.count; call.resolve() }
-            catch { call.reject("音频写入失败：\(error.localizedDescription)") }
+            catch {
+                if (error as NSError).code == NSFileWriteOutOfSpaceError {
+                    call.reject("本地空间不足，原媒体已保留。请腾出空间后重试", "MEDIA_CACHE_SPACE")
+                } else { call.reject("媒体写入失败：\(error.localizedDescription)") }
+            }
         }
     }
 
@@ -90,6 +95,8 @@ final class AudioPlayerPlugin: CAPPlugin, CAPBridgedPlugin {
     let jsName = "AudioPlayer"
     let pluginMethods: [CAPPluginMethod] = [
         CAPPluginMethod(name: "capabilities", returnType: CAPPluginReturnPromise),
+        CAPPluginMethod(name: "discardMediaCache", returnType: CAPPluginReturnPromise),
+        CAPPluginMethod(name: "libraryRecovery", returnType: CAPPluginReturnPromise),
         CAPPluginMethod(name: "begin", returnType: CAPPluginReturnPromise),
         CAPPluginMethod(name: "append", returnType: CAPPluginReturnPromise),
         CAPPluginMethod(name: "prepare", returnType: CAPPluginReturnPromise),
@@ -100,6 +107,12 @@ final class AudioPlayerPlugin: CAPPlugin, CAPBridgedPlugin {
     private static weak var instance: AudioPlayerPlugin?
     private(set) var player: AVPlayer?
     private var file: URL?, writer: PlaybackWriter?
+    // file owns a disposable upload until the last validated byte has been published.
+    private var cacheDestination: URL?
+    // A cache may be replaced while AVPlayer is still reading it. Keep the
+    // file alive until stopPlayback has released the player and its item.
+    private var pendingCacheRemoval: URL?
+    private var pendingRecovery: (home: String, expires: TimeInterval)?
     private var session = "", title = ""
     private var revision = 0, serial = 0
     private var desiredRate: Float = 1
@@ -132,7 +145,59 @@ final class AudioPlayerPlugin: CAPPlugin, CAPBridgedPlugin {
     #endif
 
     @objc func capabilities(_ call: CAPPluginCall) {
-        call.resolve(["videoAudio": true])
+        call.resolve(["videoAudio": true, "sharedFileVersion": 1, "libraryRecovery": true])
+    }
+
+    // One user action, scoped to this WebView. WebKit can lose sessionStorage
+    // together with IndexedDB, so the request must survive document navigation.
+    @objc func libraryRecovery(_ call: CAPPluginCall) {
+        DispatchQueue.main.async {
+            guard let home = call.getString("home"), UUID(uuidString: home) != nil else {
+                call.reject("首页标识无效"); return
+            }
+            let now = ProcessInfo.processInfo.systemUptime
+            if call.getBool("consume") == true {
+                let request = self.pendingRecovery
+                self.pendingRecovery = nil
+                call.resolve(["reload": request?.home == home && (request?.expires ?? 0) >= now])
+            } else {
+                self.pendingRecovery = (home, now + 8)
+                call.resolve()
+            }
+        }
+    }
+
+    private var cacheFolder: URL {
+        FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("LinguaPlaybackCache", isDirectory: true)
+    }
+    private func cacheID(_ value: String) -> String {
+        SHA256.hash(data: Data(value.utf8)).map { String(format: "%02x", $0) }.joined()
+    }
+    private func pruneCache(track: String? = nil, keeping: URL? = nil) {
+        let prefix = track.map { cacheID($0) + "-" }
+        guard let entries = try? FileManager.default.contentsOfDirectory(at: cacheFolder,
+            includingPropertiesForKeys: nil) else { return }
+        for url in entries where url != keeping && url != file {
+            if let prefix = prefix, !url.lastPathComponent.hasPrefix(prefix) { continue }
+            try? FileManager.default.removeItem(at: url)
+        }
+    }
+    @objc func discardMediaCache(_ call: CAPPluginCall) {
+        DispatchQueue.main.async {
+            guard let track = call.getString("track"), !track.isEmpty else { call.reject("媒体标识无效"); return }
+            // Keep a file currently owned by AVPlayer until release. Removing
+            // an open cache immediately can turn an otherwise healthy session
+            // into a decode error on iOS.
+            let current = self.cacheDestination?.lastPathComponent.hasPrefix(self.cacheID(track) + "-") == true
+                ? self.cacheDestination : nil
+            self.pruneCache(track: track, keeping: current)
+            if let current = current {
+                self.pendingCacheRemoval = current
+                if self.player == nil { self.cleanup() }
+            }
+            call.resolve()
+        }
     }
 
     static func clock(session: String) -> (position: Double, duration: Double, rate: Double, paused: Bool)? {
@@ -205,13 +270,6 @@ final class AudioPlayerPlugin: CAPPlugin, CAPBridgedPlugin {
                   let size = call.getInt("size"), size > 0 else { call.reject("音频文件无效"); return }
             self.cleanup()
             do {
-                let folder = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
-                    .appendingPathComponent("LinguaPlayback", isDirectory: true)
-                try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-                // This directory is exclusively our transient audio cache, never the user's library.
-                for file in try FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil) {
-                    try? FileManager.default.removeItem(at: file)
-                }
                 let ext = call.getString("extension")?.lowercased() ?? "m4a"
                 // Keep the original container hint. AVPlayer still decides codec support.
                 let supportedExtensions = [
@@ -219,16 +277,46 @@ final class AudioPlayerPlugin: CAPPlugin, CAPBridgedPlugin {
                     "aiff", "aif", "caf", "ogg", "opus", "webm", "wma"
                 ]
                 let safeExt = supportedExtensions.contains(ext) ? ext : "m4a"
-                let file = folder.appendingPathComponent(id).appendingPathExtension(safeExt)
-                guard FileManager.default.createFile(atPath: file.path, contents: nil,
-                    attributes: [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication]) else {
-                    call.reject("无法准备本地音频文件"); return
-                }
-                self.file = file; self.writer = try PlaybackWriter(file: file, size: size)
                 self.session = id
                 self.title = call.getString("title") ?? "Lingua"
                 AudioPlayerPlugin.instance = self
-                call.resolve()
+                let manager = FileManager.default
+                let file: URL
+                if let key = call.getString("cacheKey"), !key.isEmpty,
+                   let track = call.getString("track"), !track.isEmpty {
+                    let folder = self.cacheFolder
+                    try manager.createDirectory(at: folder, withIntermediateDirectories: true)
+                    let target = folder.appendingPathComponent(self.cacheID(track) + "-" + self.cacheID(key))
+                        .appendingPathExtension(safeExt)
+                    let hit = (try? target.resourceValues(forKeys: [.fileSizeKey]).fileSize) == size
+                    self.pruneCache(keeping: hit ? target : nil)
+                    self.cacheDestination = target
+                    if hit {
+                        self.file = target
+                        call.resolve(["hit": true]); return
+                    }
+                    if let space = try? folder.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey])
+                        .volumeAvailableCapacityForImportantUsage, space < Int64(size) {
+                        self.cleanup()
+                        call.reject("视频缓存需要约 " + String((size - 1) / 1048576 + 1) + " MiB，请腾出空间后重试",
+                                    "MEDIA_CACHE_SPACE"); return
+                    }
+                    file = folder.appendingPathComponent(id + ".part")
+                } else {
+                    let folder = manager.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+                        .appendingPathComponent("LinguaPlayback", isDirectory: true)
+                    try manager.createDirectory(at: folder, withIntermediateDirectories: true)
+                    for item in try manager.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil) {
+                        try? manager.removeItem(at: item)
+                    }
+                    file = folder.appendingPathComponent(id).appendingPathExtension(safeExt)
+                }
+                guard FileManager.default.createFile(atPath: file.path, contents: nil,
+                    attributes: [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication]) else {
+                    self.cleanup(); call.reject("无法准备本地媒体文件"); return
+                }
+                self.file = file; self.writer = try PlaybackWriter(file: file, size: size)
+                call.resolve(["hit": false])
             } catch { self.cleanup(); call.reject("无法准备音频：\(error.localizedDescription)") }
         }
     }
@@ -242,13 +330,26 @@ final class AudioPlayerPlugin: CAPPlugin, CAPBridgedPlugin {
     @objc func prepare(_ call: CAPPluginCall) {
         DispatchQueue.main.async {
             guard self.matches(call) else { return }
+            if let cached = self.cacheDestination, self.file == cached, self.player == nil {
+                self.preparePlayer(cached, call); return
+            }
             guard let writer = self.writer, let file = self.file else {
                 call.reject("音频尚未传输完整"); return
             }
             writer.finish(call) {
                 guard self.writer === writer else { call.reject("音频会话已更换", "AUDIO_STALE"); return }
                 self.writer = nil
-                self.preparePlayer(file, call)
+                if let target = self.cacheDestination {
+                    do {
+                        // Same directory, closed and length-checked by PlaybackWriter.
+                        try FileManager.default.moveItem(at: file, to: target)
+                        self.file = target
+                    } catch {
+                        self.cleanup()
+                        call.reject("无法保存视频缓存，请检查可用空间后重试"); return
+                    }
+                }
+                self.preparePlayer(self.cacheDestination ?? file, call)
             }
         }
     }
@@ -303,10 +404,15 @@ final class AudioPlayerPlugin: CAPPlugin, CAPBridgedPlugin {
                 if track.assetTrack?.mediaType == .video { track.isEnabled = false }
             }
             readyCall = nil; readyTimeout?.cancel(); readyTimeout = nil
-            call.resolve(snapshot()); publish("loadedmetadata")
+            var state = snapshot()
+            if let url = cacheDestination { state["path"] = url.absoluteString }
+            call.resolve(state); publish("loadedmetadata")
         }
     }
     private func failPlayback(_ message: String, code: String = "AUDIO_DECODE") {
+        // A same-size cache can still be corrupt or unsupported. Do not let a
+        // decode failure turn that bad copy into a permanent cache hit.
+        if code == "AUDIO_DECODE" { cacheDestination = nil }
         if let call = readyCall {
             readyCall = nil
             cleanup()
@@ -562,7 +668,10 @@ final class AudioPlayerPlugin: CAPPlugin, CAPBridgedPlugin {
         let hadPlayer = player != nil
         player?.pause(); player?.replaceCurrentItem(with: nil); player = nil
         writer?.cancel(); writer = nil
-        if let file = file { try? FileManager.default.removeItem(at: file) }; file = nil
+        let activeFile = file, activeCache = cacheDestination, pending = pendingCacheRemoval
+        if let activeFile = activeFile, activeFile != activeCache { try? FileManager.default.removeItem(at: activeFile) }
+        if let pending = pending { try? FileManager.default.removeItem(at: pending) }
+        file = nil; cacheDestination = nil; pendingCacheRemoval = nil
         if hadPlayer { MPNowPlayingInfoCenter.default().nowPlayingInfo = nil }
         desiredPlaying = false; ended = false; interrupted = false; resumeAfterInterruption = false
         lastNowPlaying = nil

@@ -323,21 +323,30 @@ export class NativeVideo extends NativeAudio {
     }
     return original;
   }
-  async attach(blob, record = {}) {
-    this._clearFrame();
-    if (this._url) URL.revokeObjectURL(this._url);
-    const url = this._url = URL.createObjectURL(blob);
+  get mediaUrl() { return this._url; }
+  _setCachedVideo(path) {
+    const url = path && window.LinguaNative?.convertFileSrc(path);
+    if (!url) throw Error('无法获取本地视频地址，请重试');
+    this._loadVideo(url);
+  }
+  _loadVideo(url) {
+    this._url = url;
     this._needsAlign = true; this._visualSeek = null; this._settleUntil = 0; this._coverOnAlign = false;
     this._visualRequest = null; this._unconfirmedFrame = false;
     this.video.preload = 'auto';
-    this.video.muted = true; this.video.src = this._url;
+    this.video.muted = true; this.video.src = url;
     this.video.load();
+  }
+  async attach(source, record = {}, onStage) {
+    if (this._url) this._clearVideo();
+    if (!source?.cacheKey) this._loadVideo(URL.createObjectURL(source));
+    const loading = super.attach(source, record, onStage);
+    const generation = this._generation;
     try {
-      await super.attach(blob, record);
-      if (this._url === url) { this._setVolume(); this._syncVideo(); }
-    }
-    catch (error) {
-      if (this._url === url) this._clearVideo();
+      await loading;
+      if (this._generation === generation) { this._setVolume(); this._syncVideo(); }
+    } catch (error) {
+      if (this._generation === generation) this._clearVideo();
       throw error;
     }
   }
@@ -353,7 +362,7 @@ export class NativeVideo extends NativeAudio {
     this._clearFrame();
     ++this._resumeEpoch; this._refreshing = false; this._visualRequest = null; this._needsAlign = true; this._coverOnAlign = false;
     this._visualPlaying = false; this._visualSeek = null; this.video.pause(); this.video.removeAttribute('src'); this.video.load();
-    if (this._url) URL.revokeObjectURL(this._url);
+    if (this._url.startsWith('blob:')) URL.revokeObjectURL(this._url);
     this._url = '';
   }
   async release() { this._clearVideo(); await super.release(); }

@@ -9,6 +9,7 @@ import { deleteRecords, get, getMany, isDegraded, replaceTrackFiles, values, wip
   writeBatch, updateRecord } from './store.js';
 import { discardLibraryFile, MEDIA_CHUNK, readLibraryFile, writeLibraryFile } from './media-file.js';
 import { dropTrackCfg } from './trackcfg.js';
+import { nativeApp } from './native.js';
 import { randomId } from './util.js';
 import { isMediaFile } from './media.js';
 export { MEDIA_ACCEPT as AUDIO_ACCEPT } from './media.js'; // legacy name used by file repair
@@ -35,13 +36,13 @@ export async function listTracks() {
 export const getTrack = (id) => get('tracks', id, { strict: true });
 export const trackData = (id) => get('data', id, { strict: true });
 
-async function* readChunks(audio, signal) {
+async function* readChunks(audio, signal, batchSize = 8) {
   const incomplete = () => new Error('音频数据不完整，请重新导入');
   if (!Number.isSafeInteger(audio.count) || audio.count < 1 || !audio.prefix) throw incomplete();
   let total = 0;
-  for (let i = 0; i < audio.count; i += 8) {
+  for (let i = 0; i < audio.count; i += batchSize) {
     signal?.throwIfAborted();
-    const keys = Array.from({ length: Math.min(8, audio.count - i) }, (_, n) => `${audio.prefix}|${i + n}`);
+    const keys = Array.from({ length: Math.min(batchSize, audio.count - i) }, (_, n) => `${audio.prefix}|${i + n}`);
     const batch = await getMany('audioChunks', keys, new Map(), { strict: true });
     for (const key of keys) {
       signal?.throwIfAborted();
@@ -52,6 +53,69 @@ async function* readChunks(audio, signal) {
     }
   }
   if (audio.size != null && total !== audio.size) throw incomplete();
+}
+
+/** A file read can fail when WebKit loses its database connection. Probe once
+ * with the existing strict read before suggesting a repair or a reload. */
+export async function playbackError(error, id) {
+  if (!['NotReadableError', 'NotFoundError'].includes(error?.name) || error.code === 'STORE_CONNECTION_LOST') {
+    return error;
+  }
+  if (id) {
+    try { await get('audio', id, { strict: true }); }
+    catch (cause) {
+      if (cause?.code === 'STORE_CONNECTION_LOST') return cause;
+      return new Error('本地存储暂时不可用，请稍后重试', { cause });
+    }
+  }
+  return new Error(isDegraded() ? '本地存储暂时不可用，请稍后重试' : '暂时无法读取媒体，请重试。原文件可能仍在媒体库中。', { cause: error });
+}
+
+/** Read only the manifest/file handle until the native cache reports a miss. */
+export async function mediaSource(id, { size } = {}) {
+  const audio = await get('audio', id, { strict: true });
+  if (!audio) return null;
+  // A replacement can commit while a large file is being transferred. Check
+  // the durable version again before the bridge publishes the temporary file.
+  const verify = async () => {
+    const latest = await get('audio', id, { strict: true });
+    if (latest?.storage !== audio.storage || latest?.size !== audio.size ||
+        latest?.prefix !== audio.prefix || latest?.file !== audio.file) {
+      throw Error('媒体文件已更换，请重新打开');
+    }
+  };
+  if (audio.storage === 'chunks-v1') {
+    if (!audio.prefix || !Number.isSafeInteger(audio.count) || audio.count < 1) {
+      throw Error('视频分块清单不完整，请重新导入');
+    }
+    return {
+      cacheKey: JSON.stringify([audio.storage, audio.prefix, audio.size ?? size]),
+      size: audio.size ?? size,
+      chunks: (signal) => readChunks(audio, signal, 1), verify,
+    };
+  }
+  const opfs = audio.storage === 'opfs-v1';
+  const file = opfs ? await readLibraryFile(audio) : audio;
+  if (!file) return null;
+  if (!(file instanceof Blob)) throw Error('视频数据格式不受支持，请重新导入');
+  return {
+    // Legacy Blobs have no durable version marker. Never reuse by name or size alone.
+    cacheKey: JSON.stringify(opfs ? [audio.storage, audio.file, file.size] : ['blob', randomId()]),
+    size: file.size, verify: opfs ? verify : undefined,
+    async *chunks(signal) {
+      for (let offset = 0; offset < file.size; offset += MEDIA_CHUNK) {
+        signal?.throwIfAborted();
+        yield await file.slice(offset, offset + MEDIA_CHUNK).arrayBuffer();
+      }
+    },
+  };
+}
+
+async function discardMediaCache(track) {
+  const app = nativeApp();
+  if (!app?.nativeMediaCache) return;
+  try { await app.audioPlayer.discardMediaCache({ track }); }
+  catch (error) { console.warn('未能清理视频缓存', error); }
 }
 
 async function migrateChunks(id, audio, signal, onMigration) {
@@ -281,7 +345,9 @@ export async function attachFiles(id, files) {
   const transcript = await files.transcript?.arrayBuffer();
   const audio = files.audio ? await stageMedia(id, files.audio, true) : null;
   try {
-    return (await replaceTrackFiles(id, { fields, audio, transcript })).record;
+    const result = await replaceTrackFiles(id, { fields, audio, transcript });
+    if (audio) await discardMediaCache(id);
+    return result.record;
   } catch (error) {
     await discardStaged(audio);
     throw error;
@@ -365,6 +431,7 @@ export async function flushPositions() {
 export async function removeTrack(id) {
   if (!id) return 0;
   const n = await wipeTrackAll(id);
+  await discardMediaCache(id);
   dropTrackCfg(id);
   dropStagedPosition(id);
   return n;

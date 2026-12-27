@@ -214,3 +214,48 @@ test('unavailable OPFS keeps the chunk fallback, old Blobs and small quota-const
   assert.equal(await (await lib.audioBlob(id)).text(), 'new');
   assert.equal((await store.stats()).audioChunks, 0);
 });
+
+test('native playback source yields bounded chunks without rebuilding a legacy Blob', async () => {
+  const id = await legacy();
+  const source = await lib.mediaSource(id);
+  assert.equal(source.size, 19);
+  const chunks = [];
+  for await (const bytes of source.chunks()) chunks.push(new Uint8Array(bytes));
+  assert.deepEqual(chunks.map((bytes) => bytes[0]), Array.from({ length: 19 }, (_, i) => i));
+  assert.equal(source.cacheKey, (await lib.mediaSource(id)).cacheKey);
+});
+
+test('OPFS cache identity follows same-size replacements and the source reads bounded slices only', async (t) => {
+  const input = file(new Uint8Array(MiB + 5), '课.mp4');
+  const { id } = await lib.createPreparedTrack(input, null);
+  const manifest = await store.get('audio', id);
+  t.mock.method(dir.files.get(manifest.file), 'arrayBuffer', () => assert.fail('whole file read'));
+  const source = await lib.mediaSource(id);
+  assert.equal(source.cacheKey, (await lib.mediaSource(id)).cacheKey);
+  const sizes = [];
+  for await (const chunk of source.chunks()) sizes.push(chunk.byteLength);
+  assert.deepEqual(sizes, [MiB, 5]);
+  await lib.attachFiles(id, { audio: input });
+  assert.notEqual(source.cacheKey, (await lib.mediaSource(id)).cacheKey);
+  await assert.rejects(source.verify(), /媒体文件已更换/);
+  dir.files.clear();
+  assert.equal(await lib.mediaSource(id), null);
+});
+
+test('a failed file read does not imply deletion, and a strict probe recognizes a lost WebKit connection', async () => {
+  const id = await legacy();
+  const readError = new DOMException('unreadable', 'NotReadableError');
+  const failure = await lib.playbackError(readError, id);
+  assert.match(failure.message, /暂时无法读取媒体/);
+  assert.equal(failure.cause, readError);
+  db.dropConnections();
+  db.openError = new DOMException('Connection to Indexed Database server lost.', 'UnknownError');
+  try {
+    const lost = await lib.playbackError(missing(), id);
+    assert.equal(lost.code, 'STORE_CONNECTION_LOST');
+    const opens = db.opens;
+    assert.equal(await lib.playbackError(lost, id), lost);
+    assert.equal(db.opens, opens);
+  } finally { db.openError = null; }
+  assert.equal((await lib.mediaSource(id)).size, 19);
+});

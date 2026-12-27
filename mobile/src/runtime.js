@@ -306,9 +306,14 @@ async function initialize() {
   }
   // Build 7 has audio only. Hot-updated JS must not send new video/volume
   // commands to that binary, even though the AudioPlayer plugin exists.
-  let nativeVideoAudio = false;
+  let nativeVideoAudio = false, nativeMediaCache = false, libraryRecovery = null;
   if (audioPlayer) {
-    try { nativeVideoAudio = (await audioPlayer.capabilities()).videoAudio === true; } catch { /* Older IPA. */ }
+    try {
+      const capabilities = await audioPlayer.capabilities();
+      nativeVideoAudio = capabilities.videoAudio === true;
+      nativeMediaCache = nativeVideoAudio && capabilities.sharedFileVersion === 1;
+      if (capabilities.libraryRecovery === true) libraryRecovery = (options) => audioPlayer.libraryRecovery(options);
+    } catch { /* Older IPA. */ }
   }
   // The optional bridge requires a new APK/IPA; old binaries must never pretend to support it.
   let captionPip = null;
@@ -335,7 +340,8 @@ async function initialize() {
     activityPip: Capacitor.getPlatform() === 'android' ? NativeMedia : null,
     captionPip,
     audioPlayer,
-    nativeVideoAudio,
+    nativeVideoAudio, nativeMediaCache, libraryRecovery,
+    convertFileSrc: (path) => Capacitor.convertFileSrc(path),
     speechAudio, speechVoices, speechPCM, speechExport,
     refreshCaptionPip,
     async markReady() {

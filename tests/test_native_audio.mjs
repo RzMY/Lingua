@@ -46,7 +46,10 @@ function harness(t, overrides = {}, { video: withVideo = false, reloadSource } =
         waiting: false, seeking: false, ready: false, revision: 0 };
     },
     async append(value) { calls.push(['append', value]); chunks.push(Buffer.from(value.data, 'base64')); },
-    async prepare(value) { calls.push(['prepare', value]); state.ready = true; return snapshot(); },
+    async prepare(value) {
+      calls.push(['prepare', value]); state.ready = true;
+      return snapshot({ path: '/Caches/lingua-shared.mp4' });
+    },
     async command(value) {
       calls.push(['command', value]); state.revision = value.revision;
       if (value.action === 'play') { state.paused = false; state.ended = false; }
@@ -249,6 +252,23 @@ test('audio bytes are transferred in bounded, ordered chunks without changing th
   assert.ok(h.chunks.every((b) => b.length <= 384 * 1024));
   assert.equal(h.audio.readyState, 4); assert.equal(h.audio.duration, 120);
   assert.equal(h.calls[0][1].extension, 'wav');
+});
+
+test('shared-file playback streams library chunks and uses the native path for the visual video', async (t) => {
+  const h = harness(t, {}, { video: true });
+  h.w.LinguaNative = { platform: 'ios', convertFileSrc: (path) => 'capacitor://localhost/_capacitor_file_' + path };
+  const bytes = Uint8Array.from({ length: 900000 }, (_, i) => i % 251);
+  const source = {
+    cacheKey: 'lesson-v1', size: bytes.byteLength,
+    async *chunks() { yield bytes.buffer; },
+  };
+  await h.audio.attach(source, { id: 'lesson', title: 'Lesson', audio: { name: 'lesson.mp4' } });
+  assert.deepEqual(Buffer.concat(h.chunks), Buffer.from(bytes));
+  assert.equal(h.calls[0][1].cacheKey, 'lesson-v1');
+  assert.deepEqual(h.calls.filter(([name]) => name === 'append').map(([, v]) => v.offset), [0, 393216, 786432]);
+  assert.equal(h.audio.sourceBlob, null);
+  assert.equal(h.audio.mediaUrl, 'capacitor://localhost/_capacitor_file_/Caches/lingua-shared.mp4');
+  assert.equal(h.video.src, h.audio.mediaUrl);
 });
 
 test('native clock and rate continue across backgrounding without pause or a second audio element', async (t) => {
@@ -1112,4 +1132,63 @@ test('video PiP, background, errors, source change and release retire inline fra
   assert.equal(h.frames.size, 0);
   assert.equal(h.cover(), null);
   assert.equal(h.video.paused, true);
+});
+
+test('a cache hit reads no bytes, then a history restore rechecks the source and rebuilds on a miss', async (t) => {
+  const next = { cacheKey: 'new', size: 3, async *chunks() { yield new Uint8Array([2, 3, 4]); } };
+  const h = harness(t, {}, { video: true, reloadSource: async () => next });
+  h.w.LinguaNative = { convertFileSrc: (url) => 'capacitor://localhost' + url };
+  const begin = h.bridge.begin;
+  h.bridge.begin = async (options) => { await begin(options); return { hit: options.cacheKey === 'old' }; };
+  let events = 0;
+  h.audio.addEventListener('loadedmetadata', () => events++);
+  await h.audio.attach({ cacheKey: 'old', size: 3, chunks() { assert.fail('read on hit'); } },
+    { id: 'lesson', audio: { name: 'lesson.mp4' } });
+  assert.equal(h.chunks.length, 0);
+  assert.equal(events, 1);
+  h.audio.currentTime = 42; h.audio.playbackRate = 1.5;
+  await flush();
+  h.w.dispatchEvent(new h.w.PageTransitionEvent('pagehide', { persisted: true }));
+  assert.equal(h.audio.mediaUrl, '');
+  h.w.dispatchEvent(new h.w.PageTransitionEvent('pageshow', { persisted: true }));
+  for (let i = 0; i < 30 && !h.audio.readyState; i++) await flush();
+  await flush();
+  assert.equal(events, 2);
+  assert.equal(h.audio.currentTime, 42);
+  assert.equal(h.audio.playbackRate, 1.5);
+  assert.deepEqual([...Buffer.concat(h.chunks)], [2, 3, 4]);
+  assert.deepEqual(h.calls.filter(([name]) => name === 'begin').map(([, v]) => v.cacheKey), ['old', 'new']);
+});
+
+test('a failed cache upload releases the session without publishing a partial source or reading ahead unboundedly', async (t) => {
+  const h = harness(t, { async append() { throw new Error('disk full'); } }, { video: true });
+  let reads = 0;
+  const source = { cacheKey: 'video', size: 10, async *chunks() {
+    for (let i = 0; i < 10; i++) { reads++; yield new Uint8Array([i]); }
+  } };
+  await assert.rejects(h.audio.attach(source, { id: 'lesson' }), /disk full/);
+  assert.equal(reads, 2);
+  assert.deepEqual(h.calls.map(([name]) => name), ['begin', 'release']);
+  assert.equal(h.video.hasAttribute('src'), false);
+  assert.equal(h.audio.src, '');
+  assert.equal(h.audio.sourceBlob, null);
+});
+
+test('cancelled cache writes cannot publish or report progress to a replacement session', async (t) => {
+  const h = harness(t, {}, { video: true });
+  const append = h.bridge.append;
+  let unblock, progress = 0;
+  h.bridge.append = () => new Promise((resolve) => { unblock = resolve; });
+  const source = { cacheKey: 'video', size: 3, async *chunks() { yield new Uint8Array([1, 2, 3]); } };
+  const loading = h.audio.attach(source, { id: 'lesson' }, () => progress++);
+  while (!unblock) await flush();
+  h.bridge.append = append;
+  await h.attach();
+  const session = h.audio.src;
+  unblock();
+  await assert.rejects(loading, { name: 'AbortError' });
+  assert.equal(h.audio.src, session);
+  assert.equal(h.audio.readyState, 4);
+  assert.equal(progress, 0);
+  assert.equal(h.calls.filter(([name]) => name === 'prepare').length, 1);
 });

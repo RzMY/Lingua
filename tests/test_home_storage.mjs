@@ -16,7 +16,7 @@ const { outputFiles } = await build({
 const lost = () => new DOMException('Connection to Indexed Database server lost. Refresh the page to try again', 'UnknownError');
 const settle = async () => { for (let i = 0; i < 10; i++) await new Promise((r) => setImmediate(r)); };
 
-async function home(t, db = createFakeIndexedDB()) {
+async function home(t, db = createFakeIndexedDB(), libraryRecovery) {
   const dom = new JSDOM(html, { url: 'https://localhost/', runScripts: 'outside-only', pretendToBeVisual: true });
   const w = dom.window;
   t.after(() => w.close());
@@ -39,6 +39,7 @@ async function home(t, db = createFakeIndexedDB()) {
   let reloads = 0;
   w.requestReload = () => { reloads++; };
   w.indexedDB = db;
+  if (libraryRecovery) w.LinguaNative = { libraryRecovery, async markReady() {} };
   w.matchMedia = () => ({ matches: false, addEventListener() {} });
   w.localStorage.setItem('linguatrack.config.v1', JSON.stringify({ experimental: 1 }));
   w.eval(outputFiles[0].text);
@@ -203,4 +204,31 @@ test('recovery respects workbench playback and asks before discarding temporary 
   h.find('.confirm-acts .btn-main').click();
   await settle();
   assert.equal(h.reloads, 1);
+});
+
+test('return from a player consumes a single explicit recovery action only for a visibly disconnected home', async (t) => {
+  let pending = true;
+  const requests = [];
+  const h = await home(t, undefined, async (request) => {
+    requests.push(request);
+    const reload = pending;
+    pending = false;
+    return { reload };
+  });
+  const back = async () => {
+    h.w.dispatchEvent(new h.w.PageTransitionEvent('pageshow', { persisted: true }));
+    await settle();
+  };
+  await back();
+  assert.equal(h.reloads, 0, 'healthy home never reloads');
+  await h.resume(lost());
+  await back();
+  assert.equal(h.reloads, 0, 'ordinary back is not a reload request');
+  pending = true;
+  await back();
+  assert.equal(h.reloads, 1);
+  await back();
+  assert.equal(h.reloads, 1);
+  assert.equal(requests.length, 4);
+  assert.ok(requests.every((v) => v.consume && v.home === requests[0].home && v.home.length === 36));
 });
