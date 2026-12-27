@@ -4,30 +4,36 @@ import { randomId } from './util.js';
 const LIBRARY = 'lingua-library';
 export const MEDIA_CHUNK = 1024 * 1024;
 
-async function libraryDirectory(create = false) {
+async function storageRoot() {
   const storage = globalThis.navigator?.storage;
   if (!storage?.getDirectory) throw new Error('当前环境无法访问本地媒体文件，请使用支持 OPFS 的浏览器');
-  const root = await storage.getDirectory();
-  return root.getDirectoryHandle(LIBRARY, { create });
+  return storage.getDirectory();
+}
+
+async function libraryDirectory(create = false) {
+  return (await storageRoot()).getDirectoryHandle(LIBRARY, { create });
 }
 
 function playbackFile(file, { size, type }) {
+  if (size && !file.size) throw new DOMException('Empty file snapshot', 'NotReadableError');
   if (!size || file.size !== size) throw new Error('媒体文件大小不符，请重新导入');
   // OPFS infers the MIME type from the extension. A slice can override it without reading bytes.
   return type && type !== file.type ? file.slice(0, size, type) : file;
 }
 
 export async function readLibraryFile(manifest) {
+  const root = await storageRoot();
+  let handle;
   try {
-    const dir = await libraryDirectory();
-    const handle = await dir.getFileHandle(manifest.file);
-    return playbackFile(await handle.getFile(), manifest);
+    const dir = await root.getDirectoryHandle(LIBRARY);
+    handle = await dir.getFileHandle(manifest.file);
   } catch (error) {
-    // A missing file can be repaired like a filename-only backup. Permission and I/O errors
-    // must reach the caller, so that transient failures never mark the original as missing.
+    // Only a failed name lookup indicates absence. A stale handle, unavailable
+    // root or failed snapshot must be reopened, not reported as a lost original.
     if (error.name === 'NotFoundError') return undefined;
     throw error;
   }
+  return playbackFile(await handle.getFile(), manifest);
 }
 
 /** Only discard unpublished files, or superseded ones after the IDB transaction commits. */

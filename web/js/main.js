@@ -28,7 +28,7 @@ import { DelayedRevealProgress } from './delayed-reveal.js';
 import { VirtualList } from './virtual.js';
 import { Engine } from './engine.js';
 import { setupPlayer } from './player.js';
-import { mediaKind } from './media.js';
+import { mediaKind, retryMediaRead } from './media.js';
 import { setupVideo } from './video-player.js';
 import { setupAudioPip } from './audio-pip.js';
 import { initSettings, setSetting, settings } from './settings.js';
@@ -40,8 +40,9 @@ import { createExplain, openSpeedSheet, openTrackSheet } from './ui.js';
 import { closeSheet, openSheet, sheetOpen } from './sheet.js';
 import { analyze } from './api.js';
 import { errorMessage } from './errors.js';
-import { audioBlob, mediaSource, playbackError, flushPositions, getTrack, patchTrack, saveAnalysis, setDuration, setPosition,
+import { playbackSource, playbackError, flushPositions, getTrack, patchTrack, saveAnalysis, setDuration, setPosition,
   stagePosition, trackData, transcriptBlob, savePreparedTranscript, SUB_EXT, SUB_RE } from './library.js';
+import { isDegraded } from './store.js';
 import { plainTrack } from './subtitles.js';
 import { createTranslator } from './translate.js';
 import { closeWordCard, isCardOpen, openWordCard, stopWordPronunciation } from './card.js';
@@ -91,9 +92,14 @@ let videoPlayer = null;
 let audioPip = null;
 let setupOnBack = null;
 let editingSubtitle = false;
-let pageActive = true, pageEpoch = 0;
-window.addEventListener('pagehide', () => { pageActive = false; pageEpoch++; });
-window.addEventListener('pageshow', () => { pageActive = true; });
+let restoreFailed = false;
+let pageActive = true, pageCached = false, pageEpoch = 0;
+window.addEventListener('pagehide', (event) => {
+  pageActive = false;
+  pageCached = event.persisted;
+  pageEpoch++;
+});
+window.addEventListener('pageshow', () => { pageActive = true; pageCached = false; });
 
 function syncVideoLayout() {
   const visible = videoReady && dom.setup.hidden;
@@ -356,39 +362,71 @@ function showSetup(onBack = null) {
 
 /** OPFS 文件引用或兼容格式的 Blob 直接挂到当前媒体元素, 共用字幕时间轴. */
 function videoSource(track, options) {
-  if (nativeApp()?.nativeMediaCache && /\.mp4$/i.test(track.audio?.name) && track.audio.size >= 64 * 1024 * 1024) {
-    return mediaSource(track.id, track.audio);
-  }
-  return audioBlob(track.id, options);
+  const shared = nativeApp()?.nativeMediaCache && /\.mp4$/i.test(track.audio?.name) && track.audio.size >= 64 * 1024 * 1024;
+  return playbackSource(track, { ...options, shared });
 }
 
-async function attachAudio(id) {
+async function attachAudio() {
   dom.btnPlay.disabled = true;
+  // An unfinished first upload has no clock to restore. Keep the caller
+  // waiting so openTrack still runs exactly once after a cached return.
+  for (;;) {
+    if (pageCached) await new Promise(resolve => window.addEventListener('pageshow', resolve, { once: true }));
+    if (!pageActive) throw new DOMException('Page changed', 'AbortError');
+    // Native callbacks pending at navigation may never reach this document.
+    // Stop waiting for them as well as cancelling the underlying file reads.
+    const controller = new AbortController();
+    let leave;
+    const interrupted = new Promise(resolve => { leave = () => { controller.abort(); resolve(); }; });
+    window.addEventListener('pagehide', leave, { once: true });
+    try { await Promise.race([attachSource(controller.signal), interrupted]); }
+    finally { window.removeEventListener('pagehide', leave); }
+    if (!controller.signal.aborted) return;
+  }
+}
+
+async function attachSource(signal) {
   let previous = -1;
-  const options = { onMigration: (percent) => {
+  const options = { signal, onMigration: (percent) => {
+    signal.throwIfAborted();
     if (percent !== previous) showState(`正在迁移本地媒体… ${percent}%`, '首次打开需要复制旧分块，请保持页面打开');
     previous = percent;
   } };
-  const source = audio.nativeAudio && mediaKind(record.audio) === 'video'
-    ? await videoSource(record, options) : await audioBlob(id, options);
-  if (audio.nativeAudio) {
+  const read = audio.nativeAudio && mediaKind(record.audio) === 'video' ? videoSource : playbackSource;
+  await retryMediaRead(async () => {
+    signal.throwIfAborted();
+    const source = await read(record, options);
+    signal.throwIfAborted();
+    if (!audio.nativeAudio) { attachWebMedia(source); return; }
     showState('正在加载…');
     if (source) {
       await audio.attach(source, record, (written, total) => {
+        signal.throwIfAborted();
         const percent = Math.floor(written / total * 100);
         if (percent !== previous) showState(`正在准备本地视频… ${percent}%`, '首次打开需要建立缓存，请保持页面打开');
         previous = percent;
       });
+      signal.throwIfAborted();
       audio.playbackRate = settings.rate || 1;
       objUrl = audio.mediaUrl || audio.src;
     } else {
-      await audio.release(); objUrl = '';
-      record = { ...record, audio: { ...record.audio, missing: true } };
+      await audio.release();
+      signal.throwIfAborted();
+      markMediaMissing();
     }
     clearState();
-    updateFileState(); return;
-  }
-  attachWebMedia(source);
+    updateFileState();
+  });
+}
+
+function markMediaMissing() {
+  player.suspendProgress(true);
+  objUrl = '';
+  if (track) track.audioUrl = '';
+  record = { ...record, audio: { ...record.audio, missing: true } };
+  videoReady = false;
+  syncVideoLayout();
+  updateFileState();
 }
 
 function attachWebMedia(blob) {
@@ -396,12 +434,9 @@ function attachWebMedia(blob) {
   if (objUrl) URL.revokeObjectURL(objUrl);
   objUrl = next;
   if (!next) {
-    record = { ...record, audio: { ...record.audio, missing: true } };
+    markMediaMissing();
     audio.removeAttribute('src');
     audio.load();
-    videoReady = false;
-    syncVideoLayout();
-    updateFileState();
     return;
   }
   audio.src = next;
@@ -447,7 +482,7 @@ function bindSourceLifecycle() {
     if (!event.persisted || !saved) return;
     const current = ++generation;
     try {
-      const file = await audioBlob(record.id);
+      const file = await retryMediaRead(() => playbackSource(record));
       if (current !== generation) return;
       attachWebMedia(file);
       if (track) track.audioUrl = objUrl;
@@ -467,6 +502,14 @@ function bindSourceLifecycle() {
 }
 
 function updateFileState() {
+  // A later history visit may recover after a failed restore, or another
+  // document may have supplied the missing original in the meantime.
+  if (objUrl && record?.audio?.missing) record = { ...record, audio: { ...record.audio, missing: false } };
+  if (restoreFailed && (objUrl || record?.audio?.missing)) {
+    restoreFailed = false;
+    dom.viewport.hidden = false;
+    showTrackState();
+  }
   dom.btnFiles.hidden = !record || (!record.audio?.missing && !record.transcript?.missing);
   dom.btnPlay.disabled = !objUrl;
   dom.btnPlay.title = objUrl ? '' : '请先补充音频或视频文件';
@@ -487,8 +530,8 @@ async function repairFiles() {
         return;
       }
       if (!objUrl && !record.audio?.missing) {
-        await attachAudio(record.id);
-        player.suspendProgress(false);
+        await attachAudio();
+        if (objUrl) player.suspendProgress(false);
       }
       if (track) track.audioUrl = objUrl;
       updateFileState();
@@ -507,6 +550,7 @@ async function load(id, forceSetup) {
   await flushPositions();            // 上次离开时暂存的进度先合并, 续播位置才是新的
   record = await getTrack(id);
   if (!record) {
+    if (isDegraded()) throw new Error('本地存储暂时不可用，请稍后重试');
     dom.player.hidden = true;
     showState('媒体不存在', '请返回首页选择或重新导入');
     return false;
@@ -515,7 +559,7 @@ async function load(id, forceSetup) {
   audio = isVideo ? $('video') : $('audio');
   if (audio === $('audio') && nativeApp()?.audioPlayer) {
     const { NativeAudio } = await import('./native-audio.js');
-    audio = new NativeAudio(nativeApp().audioPlayer, (source) => audioBlob(source.id));
+    audio = new NativeAudio(nativeApp().audioPlayer, playbackSource);
   }
   if (isVideo && nativeApp()?.nativeVideoAudio) {
     const { NativeVideo } = await import('./native-video.js');
@@ -554,7 +598,7 @@ async function load(id, forceSetup) {
   // track.json 载入后再按它自述的 features 精修一次 (见 apply)
   initTrackCfg(record.id, record.lang, null, onTrackCfg);
   videoPlayer?.apply();
-  await attachAudio(record.id);
+  await attachAudio();
   if (forceSetup) {
     if (record.status === 'failed' && record.error) toast(errorMessage(record.error, '上次字幕分析失败，请重试'));
     showSetup();
@@ -641,18 +685,23 @@ function apply(next) {
   //  上次停在哪儿由 library.js 记着: 这里把位置交给 player.js 决定要不要续播
   const savedPlace = entryFavorite && next.S ? favoritePosition(entryFavorite, next) : null;
   player.setTrack({ id: next.id, title, position: record?.position, startAt: savedPlace?.time });
+  if (!objUrl) player.suspendProgress(true);
   if (entryFavorite && next.S) {
     toast(savedPlace ? '已定位到收藏原文' : '字幕已变更，未找到收藏原文；收藏内容仍保留');
     entryFavorite = null;
   }
-  if (next.S) clearState();
+  showTrackState();
+  dom.btnPin.disabled = !next.S;
+  dom.btnExplain.disabled = !next.S || next.raw.subtitleMode === 'plain';
+  syncTranslate();
+}
+
+function showTrackState() {
+  if (track.S) clearState();
   else {
     showState('');
     dom.readerState.append(button('导入字幕', { main: true, glyph: 'i-doc', onPick: () => showSetup() }));
   }
-  dom.btnPin.disabled = !next.S;
-  dom.btnExplain.disabled = !next.S || next.raw.subtitleMode === 'plain';
-  syncTranslate();
 }
 
 // ---------------------------------------------------------------- 翻译
@@ -1197,30 +1246,44 @@ async function boot() {
 
 async function showPlaybackError(error) {
   if (!pageActive || error?.name === 'AbortError' || error?.code === 'AUDIO_STALE') return;
+  if (error?.code === 'MEDIA_MISSING') {
+    markMediaMissing();
+    return;
+  }
   const epoch = pageEpoch;
   const query = new URLSearchParams(location.search);
   const failure = await playbackError(error, record?.id || query.get('track'));
   if (epoch !== pageEpoch) return;
   console.error('Player load failed', error, failure);
-  if (track) dom.viewport.hidden = true;
+  if (track) {
+    restoreFailed = true;
+    dom.viewport.hidden = true;
+  }
   dom.btnPlay.disabled = true;
   showState('播放器加载失败', errorMessage(failure, '请稍后重试'));
-  if (failure?.code !== 'STORE_CONNECTION_LOST') {
-    dom.readerState.append(button('重试', { main: true, glyph: 'i-refresh', onPick: () => location.reload() }));
-    return;
-  }
+  const disconnected = failure?.code === 'STORE_CONNECTION_LOST';
+  const retry = button(disconnected ? '重新加载播放页' : '重试', {
+    main: true, glyph: 'i-refresh', onPick: () => {
+      if (!pageActive || document.hidden || !retry.isConnected || retry.disabled || sheetOpen() || editingSubtitle) return;
+      retry.disabled = true;
+      location.reload();
+    },
+  });
+  dom.readerState.append(retry);
+  if (!disconnected) return;
   const home = query.get('home');
   const recover = home && history.length > 1 && nativeApp()?.libraryRecovery;
   const action = button(recover ? '返回首页并重新加载' : '返回首页', {
-    main: true, glyph: 'i-refresh', onPick: async () => {
-      if (document.hidden || action.disabled) return;
+    onPick: async () => {
+      if (!pageActive || document.hidden || !action.isConnected || action.disabled || sheetOpen() || editingSubtitle) return;
+      const before = pageEpoch;
       action.disabled = true;
       if (recover) {
         try { await recover({ home }); }
         catch { /* The home page still offers its own manual reload. */ }
       }
       action.disabled = false;
-      if (epoch !== pageEpoch || document.hidden) return;
+      if (before !== pageEpoch || document.hidden) return;
       if (history.length > 1) history.back();
       else location.replace('index.html');
     },

@@ -38,13 +38,18 @@ export const STORES = [...CACHE_STORES, ...LIB_STORES, 'favorites', 'voicePacks'
 const mem = new Map(STORES.map((s) => [s, new Map()]));
 let degraded = false;
 let conn = null, current = null;   // 打开中或已打开的连接 Promise / 已打开的连接
+let recoveryFrame = null;
 let opened = false;                // 本文档成功打开过: 之后的失败都按临时故障处理
 const MEMORY = Symbol('memory');   // transact 的结果: 本次走内存降级
 const REPLAY = Symbol('replay');   // 事务被页面冻结打断, 恢复后重跑
 
 export const isDegraded = () => degraded;
 
-// WebKit 的存储进程退出后，同一文档里的 indexedDB.open 也可能一直失败。
+// WebKit can report an internal server error on the open in flight when
+// Networking exits. The *next* open identifies whether the connection was lost.
+const serverError = (error) => error?.name === 'UnknownError'
+  && /\bAn internal error was encountered in the Indexed Database server\b/i.test(error.message);
+
 // 只标记明确的断连，保留原生异常和出错阶段供诊断；是否重载由界面决定。
 function storeFailure(cause, phase) {
   if (cause?.name !== 'UnknownError' || !/\bConnection to Indexed Database server lost\b/i.test(cause.message)) {
@@ -132,21 +137,15 @@ function retire(db) {
   try { db?.close(); } catch { /* 连接已经关闭 */ }
 }
 
-/**
- * 打开或复用连接。只有本文档第一次打开就失败 (隐私模式 / file://) 才永久降级到内存;
- * 打开过之后的失败、断连、超时和页面冻结期间的失败都只报给这一次调用, 下次重新打开。
- */
-function connect() {
-  if (conn) return conn;
-  const startedAt = epoch;
-  const attempt = new Promise((resolve, reject) => {
-    if (typeof indexedDB === 'undefined') { reject(new Error('no indexedDB')); return; }
-    let request, abandoned = false;
-    try { request = indexedDB.open(DB_NAME, DB_VER); }
-    catch (error) { reject(error); return; }
+function openDatabase(factory, recovering = false) {
+  return new Promise((resolve, reject) => {
+    const request = factory.open(DB_NAME, DB_VER);
+    let abandoned = false;
     // 被其他页面的旧连接挡住 (blocked) 时继续等待, 超时才放弃, 不再当成存储不可用。
     const dog = watchdog(STALL_MS, () => { abandoned = true; reject(busy('open')); });
-    request.onupgradeneeded = () => {
+    request.onupgradeneeded = (event) => {
+      // A partitioned or otherwise empty recovery context is not the user's library.
+      if (abandoned || (recovering && !event.oldVersion)) { request.transaction.abort(); return; }
       const db = request.result;
       // 升级只新增 store: v2 音频库, v3 字幕原件, v4 音频分块, v5 收藏。
       for (const name of STORES) {
@@ -159,18 +158,55 @@ function connect() {
       dog.stop();
       const db = request.result;
       if (abandoned) { db.close(); return; }
-      db.onversionchange = () => retire(db);
-      // 存储进程丢失连接时浏览器会关闭它; 下一次读写重新打开。
-      db.onclose = () => forget(db);
-      opened = true;
-      if (conn === attempt) current = db;
       resolve(db);
     };
     request.onerror = () => { dog.stop(); reject(request.error || new Error('open failed')); };
-  }).catch((cause) => {
-    if (conn === attempt) conn = null;
+  });
+}
+
+// After a WebKit storage-process exit even a new open() on the document's
+// IDBFactory can be permanently disconnected. A blank same-origin document
+// has a fresh factory. Keep it alive for the connection, without navigating
+// the player, interrupting playback or touching drafts on the home page.
+async function openConnection() {
+  try { return await openDatabase(indexedDB); }
+  catch (cause) {
+    if (!frozen && serverError(cause)) {
+      try { return await openDatabase(indexedDB); }
+      catch (next) { cause = next; }
+    }
     const error = storeFailure(cause, 'open');
-    if (!opened && startedAt === epoch && error?.name !== 'StoreBusyError'
+    if (error?.code !== 'STORE_CONNECTION_LOST' || frozen || !globalThis.document?.body) throw error;
+    recoveryFrame?.remove();
+    recoveryFrame = null;
+    const frame = document.createElement('iframe');
+    frame.hidden = true;
+    try {
+      document.body.append(frame);
+      const db = await openDatabase(frame.contentWindow.indexedDB, true);
+      recoveryFrame = frame;
+      return db;
+    } catch {
+      frame.remove();
+      throw error;
+    }
+  }
+}
+
+// Share recovery with all pending transactions. A server fault, even on the
+// first open, must never switch this document to an empty memory library.
+function connect() {
+  if (conn) return conn;
+  const startedAt = epoch;
+  const attempt = openConnection().then((db) => {
+    db.onversionchange = () => retire(db);
+    db.onclose = () => forget(db);
+    opened = true;
+    if (conn === attempt) current = db;
+    return db;
+  }).catch((error) => {
+    if (conn === attempt) conn = null;
+    if (!opened && startedAt === epoch && !serverError(error) && error?.name !== 'StoreBusyError'
         && error?.code !== 'STORE_CONNECTION_LOST') degraded = true;
     throw error;
   });

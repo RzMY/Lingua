@@ -9,6 +9,7 @@ import releaseConfig from '../mobile/release-config.json' with { type: 'json' };
 const result = await build({
   entryPoints: [fileURLToPath(new URL('../mobile/src/runtime.js', import.meta.url))],
   bundle: true, write: false, format: 'iife', globalName: 'NativeTest',
+  define: { 'location.reload': 'window.testReload' },
   plugins: [{ name: 'native-test-adapter', setup(b) {
     b.onResolve({ filter: /^@(capacitor|capgo)\// }, (args) => ({ path: args.path, namespace: 'mock' }));
     b.onLoad({ filter: /.*/, namespace: 'mock' }, () => ({ contents: `
@@ -18,10 +19,18 @@ const result = await build({
 });
 const code = result.outputFiles[0].text;
 async function harness(saved = {}, options = {}) {
-  const dom = new JSDOM('<html><head></head><body></body></html>', { url: 'https://localhost/index.html', runScripts: 'outside-only' });
+  const dom = new JSDOM('<html><head></head><body></body></html>', {
+    url: 'https://localhost/' + (options.player ? 'player.html?track=lesson' : 'index.html'), runScripts: 'outside-only',
+  });
   const { window } = dom;
   const values = new Map(Object.entries(saved));
   const calls = [], events = {}, presentations = [], systemBars = [], exports = new Map(), shares = [];
+  if (options.player) {
+    window.document.body.innerHTML = '<div id="readerState" hidden></div>';
+    Object.defineProperty(window.document, 'hidden', { configurable: true, value: false });
+    window.performance.getEntriesByType = () => [{ type: options.player }];
+    window.testReload = () => calls.push('reload');
+  }
   window.HTMLDialogElement.prototype.showModal = function () { this.open = true; };
   window.HTMLDialogElement.prototype.close = function () { this.open = false; this.dispatchEvent(new window.Event('close')); };
   window.confirm = () => true;
@@ -71,6 +80,57 @@ const updateManifest = { schema: 1, appId: 'app.linguatrack.mobile', nativeRevis
 const updateResponse = async () => ({ status: 200, data: updateManifest });
 const clickText = (h, text) => [...h.window.document.querySelectorAll('button')].find((b) => b.textContent === text).click();
 
+test('only an unmounted iOS player with a lost session can restart its first navigation once', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  for (const scenario of ['lost', 'healthy', 'ready', 'left', 'hidden', 'reload', 'android']) {
+    const h = await harness({}, { player: scenario === 'reload' ? 'reload' : 'navigate',
+      platform: scenario === 'android' ? 'android' : 'ios' });
+    const w = h.window;
+    if (scenario === 'ready') await w.LinguaNative.markReady();
+    if (scenario === 'left') w.dispatchEvent(new w.PageTransitionEvent('pagehide'));
+    if (scenario === 'hidden') {
+      Object.defineProperty(w.document, 'hidden', { value: true });
+      w.document.dispatchEvent(new w.Event('visibilitychange'));
+    }
+    if (scenario !== 'healthy') w.sessionStorage.clear();
+    t.mock.timers.tick(1999);
+    assert.equal(h.calls.includes('reload'), false, scenario);
+    t.mock.timers.tick(10000);
+    assert.equal(h.calls.filter(c => c === 'reload').length, scenario === 'lost' ? 1 : 0, scenario);
+    assert.equal(w.document.getElementById('readerState').hidden, scenario !== 'reload', scenario);
+    if (scenario === 'reload') {
+      w.document.querySelector('#readerState button').click();
+      assert.ok(h.calls.includes('reload'));
+    }
+    h.close();
+  }
+});
+
+test('the iOS startup watcher keeps checking until the entry point is ready', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const h = await harness({}, { player: 'navigate', platform: 'ios' });
+  t.after(h.close);
+  t.mock.timers.tick(2500);
+  assert.equal(h.calls.includes('reload'), false);
+  h.window.sessionStorage.clear();
+  t.mock.timers.tick(2000);
+  assert.equal(h.calls.filter(c => c === 'reload').length, 1);
+});
+
+test('the iOS startup watcher defers recovery while a settings panel is open', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const h = await harness({}, { player: 'navigate', platform: 'ios' });
+  t.after(h.close);
+  h.window.LinguaNative.settings();
+  t.mock.timers.tick(2500);
+  h.window.sessionStorage.clear();
+  t.mock.timers.tick(2000);
+  assert.equal(h.calls.includes('reload'), false);
+  h.window.document.querySelector('dialog')?.close();
+  t.mock.timers.tick(2000);
+  assert.equal(h.calls.filter(c => c === 'reload').length, 1);
+});
+
 test('native audio is independent of PiP support and forwards native events to the player', async (t) => {
   let listener;
   const bridge = { addListener: async (name, handler) => { assert.equal(name, 'stateChanged'); listener = handler; } };
@@ -83,6 +143,40 @@ test('native audio is independent of PiP support and forwards native events to t
   assert.equal(received.position, 15); assert.equal(received.paused, false);
   const browser = await harness({}, { platform: 'android', audioPlayer: bridge }); t.after(browser.close);
   assert.ok(browser.window.LinguaNative.audioPlayer);
+});
+
+test('a cached iOS document resubscribes to native events before restoring playback', async (t) => {
+  for (const platform of ['ios', 'android']) {
+    const subscriptions = new Set();
+    const bridge = {
+      async addListener(name, handler) {
+        assert.equal(name, 'stateChanged');
+        subscriptions.add(handler);
+        return { remove: async () => subscriptions.delete(handler) };
+      },
+    };
+    const h = await harness({}, { platform, audioPlayer: bridge });
+    t.after(h.close);
+    const w = h.window;
+    const received = [];
+    w.addEventListener('native-audio-state', ({ detail }) => received.push(detail.position));
+    w.addEventListener('pageshow', (event) => {
+      if (event.persisted) for (const notify of subscriptions) notify({ position: 8.9, seeking: false });
+    });
+    w.dispatchEvent(new w.PageTransitionEvent('pageshow', { persisted: false }));
+    for (let i = 0; i < 2; i++) {
+      w.dispatchEvent(new w.PageTransitionEvent('pagehide', { persisted: true }));
+      if (platform === 'ios') {
+        subscriptions.clear(); // CapacitorBridge.reset()
+        delete h.events.appStateChange;
+      }
+      w.dispatchEvent(new w.PageTransitionEvent('pageshow', { persisted: true }));
+      await new Promise((resolve) => setImmediate(resolve));
+      assert.equal(typeof h.events.appStateChange, 'function');
+      assert.equal(subscriptions.size, 1);
+    }
+    assert.deepEqual(received, [8.9, 8.9]);
+  }
 });
 
 test('video audio is enabled only by binaries supporting the extended native API', async (t) => {

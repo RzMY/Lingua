@@ -210,6 +210,51 @@ test('WebKit connection loss on first open never redirects reads or writes to an
   assert.equal(await fresh.get('tracks', 'k1', { strict: true }), 4);
 });
 
+test('a recovery context cannot create an empty library, even on concurrent first reads and writes', async (t) => {
+  const fresh = await import('../web/js/store.js?empty-recovery-context');
+  fake.openError = new DOMException('Connection to Indexed Database server lost.', 'UnknownError');
+  let frames = 0, aborted = 0;
+  const other = { open() {
+    const request = { transaction: { abort() {
+      aborted++;
+      request.error = new DOMException('aborted', 'AbortError');
+      request.onerror();
+    } } };
+    queueMicrotask(() => request.onupgradeneeded({ oldVersion: 0 }));
+    return request;
+  } };
+  doc.body = { append() { frames++; } };
+  doc.createElement = () => ({ contentWindow: { indexedDB: other }, remove() { frames--; } });
+  t.after(() => { delete doc.body; delete doc.createElement; });
+  await Promise.all([
+    assert.rejects(fresh.values('tracks', { strict: true }), { code: 'STORE_CONNECTION_LOST' }),
+    assert.rejects(fresh.writeBatch({ tracks: [{ key: 'k1', value: 'bad' }] }), { code: 'STORE_CONNECTION_LOST' }),
+  ]);
+  assert.equal(aborted, 1);
+  assert.equal(frames, 0);
+  assert.equal(fresh.isDegraded(), false);
+  fake.openError = null;
+  assert.equal(await fresh.get('tracks', 'k1', { strict: true }), 4);
+});
+
+test('a WebKit server error during the first open gets a bounded recheck and never makes the library look empty', async (t) => {
+  const fresh = await import('../web/js/store.js?first-open-server-error');
+  const internal = new DOMException('An internal error was encountered in the Indexed Database server', 'UnknownError');
+  fake.openError = internal;
+  const opens = fake.opens;
+  await assert.rejects(fresh.values('tracks', { strict: true }), internal);
+  assert.equal(fake.opens, opens + 2);
+  assert.equal(fresh.isDegraded(), false);
+  const open = fake.open.bind(fake);
+  t.mock.method(fake, 'open', (...args) => {
+    if (fake.opens === opens + 3) fake.openError = new DOMException('Connection to Indexed Database server lost.', 'UnknownError');
+    return open(...args);
+  });
+  await assert.rejects(fresh.get('tracks', 'k1', { strict: true }), { code: 'STORE_CONNECTION_LOST' });
+  fake.openError = null;
+  assert.equal(await fresh.get('tracks', 'k1', { strict: true }), 4);
+});
+
 test('transaction disconnects get one reconnect attempt before reporting the failing phase', async () => {
   const cause = new DOMException('Connection to Indexed Database server lost', 'UnknownError');
   let attempts = 0;

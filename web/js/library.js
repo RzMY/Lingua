@@ -11,7 +11,7 @@ import { discardLibraryFile, MEDIA_CHUNK, readLibraryFile, writeLibraryFile } fr
 import { dropTrackCfg } from './trackcfg.js';
 import { nativeApp } from './native.js';
 import { randomId } from './util.js';
-import { isMediaFile } from './media.js';
+import { isMediaFile, mediaReadFailed } from './media.js';
 export { MEDIA_ACCEPT as AUDIO_ACCEPT } from './media.js'; // legacy name used by file repair
 
 const now = () => new Date().toISOString();
@@ -36,6 +36,10 @@ export async function listTracks() {
 export const getTrack = (id) => get('tracks', id, { strict: true });
 export const trackData = (id) => get('data', id, { strict: true });
 
+// Values from a recovered IndexedDB connection can belong to another window.
+// Check their binary type without copying large buffers into this realm.
+const isBuffer = (value) => Object.prototype.toString.call(value) === '[object ArrayBuffer]';
+
 async function* readChunks(audio, signal, batchSize = 8) {
   const incomplete = () => new Error('音频数据不完整，请重新导入');
   if (!Number.isSafeInteger(audio.count) || audio.count < 1 || !audio.prefix) throw incomplete();
@@ -47,7 +51,7 @@ async function* readChunks(audio, signal, batchSize = 8) {
     for (const key of keys) {
       signal?.throwIfAborted();
       const bytes = batch.get(key);
-      if (!(bytes instanceof ArrayBuffer) || !bytes.byteLength) throw incomplete();
+      if (!isBuffer(bytes) || !bytes.byteLength) throw incomplete();
       total += bytes.byteLength;
       yield bytes;
     }
@@ -58,17 +62,29 @@ async function* readChunks(audio, signal, batchSize = 8) {
 /** A file read can fail when WebKit loses its database connection. Probe once
  * with the existing strict read before suggesting a repair or a reload. */
 export async function playbackError(error, id) {
-  if (!['NotReadableError', 'NotFoundError'].includes(error?.name) || error.code === 'STORE_CONNECTION_LOST') {
+  if (!mediaReadFailed(error) || error.code === 'STORE_CONNECTION_LOST') {
     return error;
   }
   if (id) {
     try { await get('audio', id, { strict: true }); }
     catch (cause) {
-      if (cause?.code === 'STORE_CONNECTION_LOST') return cause;
+      if (cause?.code === 'STORE_CONNECTION_LOST'
+          || ['NotAllowedError', 'SecurityError', 'QuotaExceededError'].includes(cause?.name)) return cause;
       return new Error('本地存储暂时不可用，请稍后重试', { cause });
     }
   }
-  return new Error(isDegraded() ? '本地存储暂时不可用，请稍后重试' : '暂时无法读取媒体，请重试。原文件可能仍在媒体库中。', { cause: error });
+  return new Error(isDegraded() ? '本地存储暂时不可用，请稍后重试' : '暂时无法读取媒体，请稍后重试。', { cause: error });
+}
+
+/** A null source opens file repair. Recheck both the track and the current
+ * manifest so a failed connection or a concurrent replacement cannot do that. */
+export async function playbackSource(record, { shared = false, ...options } = {}) {
+  const read = () => shared ? mediaSource(record.id, record.audio) : audioBlob(record.id, options);
+  const source = await read();
+  if (source) return source;
+  if (isDegraded()) throw new Error('本地存储暂时不可用，请稍后重试');
+  if (!await getTrack(record.id)) throw new Error('这条媒体已移除，请返回首页选择其他媒体');
+  return read();
 }
 
 /** Read only the manifest/file handle until the native cache reports a miss. */
@@ -97,7 +113,9 @@ export async function mediaSource(id, { size } = {}) {
   const opfs = audio.storage === 'opfs-v1';
   const file = opfs ? await readLibraryFile(audio) : audio;
   if (!file) return null;
-  if (!(file instanceof Blob)) throw Error('视频数据格式不受支持，请重新导入');
+  if (!['[object Blob]', '[object File]'].includes(Object.prototype.toString.call(file))) {
+    throw Error('视频数据格式不受支持，请重新导入');
+  }
   return {
     // Legacy Blobs have no durable version marker. Never reuse by name or size alone.
     cacheKey: JSON.stringify(opfs ? [audio.storage, audio.file, file.size] : ['blob', randomId()]),
@@ -105,7 +123,10 @@ export async function mediaSource(id, { size } = {}) {
     async *chunks(signal) {
       for (let offset = 0; offset < file.size; offset += MEDIA_CHUNK) {
         signal?.throwIfAborted();
-        yield await file.slice(offset, offset + MEDIA_CHUNK).arrayBuffer();
+        const end = Math.min(offset + MEDIA_CHUNK, file.size);
+        const bytes = await file.slice(offset, end).arrayBuffer();
+        if (bytes.byteLength !== end - offset) throw new DOMException('Short media read', 'NotReadableError');
+        yield bytes;
       }
     },
   };
@@ -164,7 +185,7 @@ export async function audioBlob(id, { signal, onMigration } = {}) {
 
 export async function transcriptBlob(id) {
   const saved = await get('transcripts', id, { strict: true });
-  return saved instanceof ArrayBuffer ? new Blob([saved]) : saved;
+  return isBuffer(saved) ? new Blob([saved]) : saved;
 }
 
 /** 播放页拿到的是 blob URL; 用完记得 `URL.revokeObjectURL`. */

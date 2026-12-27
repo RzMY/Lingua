@@ -1,0 +1,271 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { readFile } from 'node:fs/promises';
+import { fileURLToPath } from 'node:url';
+import { build } from 'esbuild';
+import { JSDOM } from 'jsdom';
+import { createFakeIndexedDB } from './idb_fake.mjs';
+
+const html = await readFile(new URL('../web/player.html', import.meta.url), 'utf8');
+const { outputFiles } = await build({
+  entryPoints: [fileURLToPath(new URL('../web/js/main.js', import.meta.url))],
+  bundle: true, write: false, format: 'iife', define: { 'location.reload': 'window.requestReload' },
+});
+const lost = () => new DOMException('Connection to Indexed Database server lost.', 'UnknownError');
+const settle = async () => { for (let i = 0; i < 60; i++) await new Promise((r) => setImmediate(r)); };
+
+// Run the real player, storage, FileReader and native adapter. Only the OS bridge
+// and the backing IDB service are simulated. IDB returns cross-window buffers.
+async function player(t, { readError, missing, disconnected, fresh, native = true, loseAppend } = {}) {
+  const { window: w } = new JSDOM(html, { url: 'https://localhost/player.html?track=lesson&debug',
+    runScripts: 'outside-only', pretendToBeVisual: true });
+  t.after(() => { w.dispatchEvent(new w.PageTransitionEvent('pagehide')); w.close(); });
+  const db = createFakeIndexedDB(), calls = [], messages = [], failures = [];
+  const find = selector => w.document.querySelector(selector);
+  w.console.error = (...args) => failures.push(args);
+  w.matchMedia = () => ({ matches: false, addEventListener() {} });
+  w.ResizeObserver = class { observe() {} };
+  w.HTMLCanvasElement.prototype.getContext = () => ({ measureText: text => ({ width: text.length * 8 }) });
+  w.HTMLMediaElement.prototype.load = w.HTMLMediaElement.prototype.pause = () => {};
+  w.URL.createObjectURL = () => 'blob:lesson';
+  w.URL.revokeObjectURL = () => {};
+  w.requestReload = () => calls.push('reload');
+  w.localStorage.setItem('linguatrack.track.lesson', JSON.stringify({ tr: 0 }));
+  const track = { id: 'lesson', title: 'Lesson', position: 8.9, duration: 60,
+    audio: { name: 'lesson.wav', size: 3, type: 'audio/wav' } };
+  db.data.set('tracks', new Map([['lesson', { v: track }]]));
+  db.data.set('data', new Map([['lesson', { v: { id: 'lesson', language: 'en', audio: { duration: 60 },
+    sentences: [{ start: 0, end: 20, text: 'Lesson', words: [{ text: 'Lesson' }] }] } }]]));
+  if (!missing) {
+    db.data.set('audio', new Map([['lesson', { v: { storage: 'chunks-v1', prefix: 'p', count: 1, size: 3 } }]]));
+    db.data.set('audioChunks', new Map([['p|0', { v: new Uint8Array([1, 2, 3]).buffer }]]));
+  }
+  w.indexedDB = db;
+  if (disconnected) db.openError = lost();
+  if (fresh) Object.defineProperty(w.HTMLIFrameElement.prototype, 'contentWindow', {
+    get: () => ({ indexedDB: fresh(db) }),
+  });
+  db.holdRequest = (tx) => { if (tx.names.includes('audioChunks')) calls.push('source'); return false; };
+  const original = w.FileReader.prototype.readAsDataURL;
+  let reads = 0;
+  w.FileReader.prototype.readAsDataURL = function (blob) {
+    const error = readError?.(++reads, db, w);
+    if (error === 'pending') return;
+    if (!error) return original.call(this, blob);
+    Object.defineProperty(this, 'error', { value: error });
+    queueMicrotask(() => this.dispatchEvent(new w.Event('error')));
+  };
+  let state;
+  if (native) w.LinguaNative = { platform: 'ios', async markReady() {}, audioPlayer: {
+    async begin({ session }) {
+      calls.push('begin');
+      state = { session, serial: 1, position: 0, duration: 60, rate: 1, paused: true, ready: true, revision: 0 };
+    },
+    async append() {
+      calls.push('append');
+      if (loseAppend) {
+        loseAppend = false;
+        w.dispatchEvent(new w.PageTransitionEvent('pagehide', { persisted: true }));
+        return new Promise(() => {}); // Capacitor dropped this callback at navigation.
+      }
+    },
+    async prepare() { calls.push('prepare'); return state; },
+    async command({ revision, position, rate }) {
+      return state = { ...state, revision, serial: state.serial + 1, position: position ?? state.position, rate: rate ?? state.rate };
+    },
+    async release() { calls.push('release'); },
+  } };
+  const box = find('#readerState');
+  for (const node of [box, find('#toast')]) new w.MutationObserver(() => {
+    if (!node.hidden && node.textContent) messages.push(node.textContent);
+  }).observe(node, { childList: true, subtree: true, attributes: true });
+  w.eval(outputFiles[0].text);
+  await settle();
+  return { w, db, calls, messages, failures, find, box, media: w.LT.engine.audio,
+    visit: (type) => w.dispatchEvent(new w.PageTransitionEvent(type, { persisted: true })) };
+}
+
+for (const name of ['NotReadableError', 'NotFoundError']) {
+  test(`${name} during a native upload silently reopens the source and preserves the lesson`, async (t) => {
+    const h = await player(t, { readError: n => n === 1 && new DOMException('stale', name) });
+    assert.deepEqual(h.calls, ['source', 'begin', 'release', 'source', 'begin', 'append', 'prepare']);
+    assert.equal(h.media.currentTime, 8.9);
+    assert.equal(h.w.LT.track.S, 1);
+    assert.equal(h.find('#btnPlay').disabled, false);
+    assert.equal(h.find('#btnFiles').hidden, true);
+    assert.equal(h.box.hidden, true);
+    assert.doesNotMatch(h.messages.join(''), /失败|重试|选择|补充|断开/);
+    assert.deepEqual(h.failures, []);
+  });
+}
+
+test('a simultaneous file and database failure reconnects silently and writes progress to the original library', async (t) => {
+  const h = await player(t, {
+    readError(n, db) {
+      if (n !== 1) return;
+      db.dropConnections();
+      db.openError = lost();
+      return new DOMException('stale', 'NotFoundError');
+    },
+    fresh(db) {
+      db.openError = null;
+      return db;
+    },
+  });
+  assert.equal(h.w.document.querySelectorAll('iframe').length, 1);
+  assert.equal(h.media.currentTime, 8.9);
+  assert.equal(h.w.LT.track.sentences[0].text, 'Lesson');
+  h.media.currentTime = 17;
+  await settle();
+  h.media.dispatchEvent(new h.w.Event('pause'));
+  await settle();
+  assert.equal(h.db.data.get('tracks').get('lesson').v.position, 17);
+  assert.equal(h.db.data.get('audioChunks').size, 1);
+  assert.doesNotMatch(h.messages.join(''), /失败|重试|选择|补充|断开/);
+  assert.deepEqual(h.failures, []);
+});
+
+test('history restoration retries the native transfer without losing the saved clock, rate, loop or pause', async (t) => {
+  const h = await player(t, { readError: n => n === 2 && new DOMException('stale', 'NotReadableError') });
+  h.media.currentTime = 22;
+  h.media.playbackRate = 1.5;
+  h.w.LT.engine.setRepeat(2);
+  await settle();
+  h.visit('pagehide');
+  h.visit('pageshow');
+  await settle();
+  assert.equal(h.media.currentTime, 22);
+  assert.equal(h.media.playbackRate, 1.5);
+  assert.equal(h.media.paused, true);
+  assert.equal(h.media._loop.all, true);
+  assert.equal(h.w.LT.track.audioUrl, h.media.src);
+  assert.equal(h.calls.filter(c => c === 'begin').length, 3);
+  assert.deepEqual(h.failures, []);
+  assert.doesNotMatch(h.messages.join(''), /失败|重试|选择|补充|断开/);
+});
+
+for (const native of [false, true]) {
+  test(`an original removed while cached offers repair and never stages a zero clock (native=${native})`, async (t) => {
+    const h = await player(t, { native });
+    h.media.currentTime = 12;
+    await settle();
+    h.visit('pagehide');
+    h.db.data.get('audio').clear();
+    h.visit('pageshow');
+    await settle();
+    assert.equal(h.find('#btnFiles').hidden, false);
+    assert.equal(h.find('#btnPlay').disabled, true);
+    assert.equal(h.w.LT.track.S, 1);
+    h.visit('pagehide');
+    assert.equal(JSON.parse(h.w.localStorage.getItem('linguatrack.positions.v1')).lesson.position, 12);
+    assert.deepEqual(h.failures, []);
+  });
+}
+
+test('repeated stale reads stop after one retry and never offer file repair', async (t) => {
+  const h = await player(t, { readError: () => new DOMException('stale', 'NotFoundError') });
+  assert.deepEqual(h.calls, ['source', 'begin', 'release', 'source', 'begin', 'release']);
+  assert.match(h.box.textContent, /暂时无法读取媒体/);
+  assert.doesNotMatch(h.box.textContent, /重新选择|不存在|缺失|重新导入/);
+  assert.equal(h.find('#btnFiles').hidden, true);
+  assert.equal(h.failures.length, 1);
+  assert.equal(h.db.data.get('tracks').get('lesson').v.position, 8.9);
+});
+
+for (const [name, message] of [['NotAllowedError', /权限/], ['SecurityError', /权限/], ['QuotaExceededError', /空间不足/]]) {
+  test(`${name} during transfer preserves the original and shows specific guidance without retrying`, async (t) => {
+    const h = await player(t, { readError: () => new DOMException('failed', name) });
+    assert.deepEqual(h.calls, ['source', 'begin', 'release']);
+    assert.match(h.box.textContent, message);
+    assert.doesNotMatch(h.box.textContent, /重新选择|不存在|重新导入|断开/);
+    assert.equal(h.find('#btnFiles').hidden, true);
+    assert.equal(h.db.data.get('audioChunks').size, 1);
+    assert.equal(h.db.data.get('tracks').get('lesson').v.position, 8.9);
+  });
+}
+
+test('a second history visit can recover an earlier failed restore without a stale error view', async (t) => {
+  const h = await player(t, { readError: n => [2, 3].includes(n) && new DOMException('stale', 'NotFoundError') });
+  h.media.currentTime = 23;
+  await settle();
+  h.visit('pagehide');
+  h.visit('pageshow');
+  await settle();
+  assert.match(h.box.textContent, /暂时无法读取媒体/);
+  h.visit('pagehide');
+  h.visit('pageshow');
+  await settle();
+  assert.equal(h.media.currentTime, 23);
+  assert.equal(h.box.hidden, true);
+  assert.equal(h.find('#viewport').hidden, false);
+  assert.equal(h.find('#btnPlay').disabled, false);
+});
+
+test('a failed reconnection exposes a direct manual action without an automatic reload loop', async (t) => {
+  const h = await player(t, { disconnected: true });
+  assert.match(h.box.textContent, /本地存储连接已断开/);
+  assert.doesNotMatch(h.box.textContent, /媒体不存在|重新导入/);
+  assert.equal(h.w.document.querySelectorAll('iframe').length, 0);
+  assert.deepEqual(h.calls, []);
+  const retry = h.box.querySelector('button');
+  assert.equal(retry.textContent, '重新加载播放页');
+  retry.click(); retry.click();
+  assert.deepEqual(h.calls, ['reload']);
+});
+
+test('a confirmed missing source keeps subtitles and saved progress and offers file repair', async (t) => {
+  const h = await player(t, { missing: true });
+  assert.equal(h.w.LT.track.S, 1);
+  assert.equal(h.find('#btnPlay').disabled, true);
+  assert.equal(h.find('#btnFiles').hidden, false);
+  assert.match(h.find('.transfer-status').textContent, /待补充 1 个媒体文件/);
+  h.visit('pagehide');
+  assert.equal(h.w.localStorage.getItem('linguatrack.positions.v1'), null);
+  assert.deepEqual(h.failures, []);
+});
+
+test('leaving during a stale read cancels the retry without an error or a new session', async (t) => {
+  const h = await player(t, { readError(_n, _db, w) {
+    w.dispatchEvent(new w.PageTransitionEvent('pagehide'));
+    return new DOMException('stale', 'NotReadableError');
+  } });
+  assert.equal(h.calls.filter(c => c === 'begin').length, 1);
+  assert.equal(h.media.src, '');
+  assert.deepEqual(h.failures, []);
+  assert.doesNotMatch(h.messages.join(''), /失败|重试|选择|补充|断开/);
+});
+
+for (const failure of ['pending', 'rejected']) {
+  test(`returning to an interrupted first upload finishes loading once at the saved position (${failure})`, async (t) => {
+    const h = await player(t, { readError(n, _db, w) {
+      if (n !== 1) return;
+      queueMicrotask(() => w.dispatchEvent(new w.PageTransitionEvent('pagehide', { persisted: true })));
+      return failure === 'pending' ? failure : new DOMException('stale', 'NotReadableError');
+    } });
+    assert.equal(h.calls.filter(c => c === 'begin').length, 1);
+    assert.equal(h.w.localStorage.getItem('linguatrack.positions.v1'), null);
+    h.visit('pageshow');
+    await settle();
+    assert.equal(h.calls.filter(c => c === 'begin').length, 2);
+    assert.equal(h.calls.filter(c => c === 'release').length, 1);
+    assert.equal(h.calls.filter(c => c === 'prepare').length, 1);
+    assert.equal(h.box.hidden, true);
+    assert.equal(h.w.LT.track.S, 1);
+    assert.equal(h.media.currentTime, 8.9);
+    assert.equal(h.media.paused, true);
+    assert.deepEqual(h.failures, []);
+    assert.doesNotMatch(h.messages.join(''), /失败|重试|选择|补充|断开/);
+  });
+}
+
+test('a cached return does not wait for a bridge callback discarded during navigation', async (t) => {
+  const h = await player(t, { loseAppend: true });
+  assert.deepEqual(h.calls, ['source', 'begin', 'append', 'release']);
+  h.visit('pageshow');
+  await settle();
+  assert.deepEqual(h.calls.slice(4), ['source', 'begin', 'append', 'prepare']);
+  assert.equal(h.box.hidden, true);
+  assert.equal(h.media.currentTime, 8.9);
+  assert.equal(h.w.LT.track.S, 1);
+  assert.deepEqual(h.failures, []);
+});

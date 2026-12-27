@@ -8,12 +8,26 @@ const browsers = require(process.argv[2] || 'playwright');
 const base = process.argv[3];
 
 (async () => {
-  const browser = await browsers[engine].launch();
+  // WebKit private contexts lack writable OPFS. Use an isolated temporary profile.
+  const browser = engine === 'webkit' ? await browsers.webkit.launchPersistentContext('') : await browsers[engine].launch();
   try {
     const page = await browser.newPage();
     const errors = [];
     page.on('pageerror', (error) => errors.push(error.message));
     await page.addInitScript(() => {
+      // Fail only the original document's factory. The recovery iframe must
+      // open and use the same real IndexedDB database and OPFS originals.
+      if (window === window.top && location.search.includes('disconnect')) {
+        IDBFactory.prototype.open = () => {
+          throw new DOMException('Connection to Indexed Database server lost.', 'UnknownError');
+        };
+        const read = FileSystemFileHandle.prototype.getFile;
+        window.snapshots = 0;
+        FileSystemFileHandle.prototype.getFile = async function () {
+          if (++window.snapshots === 1) throw new DOMException('Stale snapshot', 'NotFoundError');
+          return read.call(this);
+        };
+      }
       const stats = window.mediaIO = { chunks: 0, largestRead: 0, revoked: 0, decoded: 0 };
       const get = IDBObjectStore.prototype.get, read = Blob.prototype.arrayBuffer, revoke = URL.revokeObjectURL;
       IDBObjectStore.prototype.get = function (...args) {
@@ -56,6 +70,14 @@ const base = process.argv[3];
       assert.equal(imported.chunks, 0);
       assert.ok(imported.max <= 1024 * 1024);
       await page.goto(base + '/player.html?debug&track=' + imported.id);
+      // A paused <audio preload="metadata"> can stay at HAVE_METADATA in
+      // WebKit until the first user gesture. Exercise playback before seeking.
+      if (engine === 'webkit' && /\.m4a$/i.test(fixture)) {
+        await page.waitForFunction(() => window.LT?.track && LT.engine.audio.readyState >= 1);
+        await page.click('#btnPlay');
+        await page.waitForFunction(() => LT.engine.audio.currentTime > 0 && !LT.engine.audio.paused);
+        await page.click('#btnPlay');
+      }
       await page.waitForFunction(() => window.LT?.track && LT.engine.audio.readyState >= 2 && !LT.engine.audio.seeking);
       const firstFrame = await page.evaluate(() => Math.round(performance.now()));
       for (const ratio of [0.7, 0.1]) {
@@ -83,9 +105,20 @@ const base = process.argv[3];
       assert.equal(reads.chunks, 0);
       assert.equal(reads.largestRead, 0);
       assert.equal(reads.decoded, 0);
+      await page.goto(base + '/player.html?debug&disconnect&track=' + imported.id);
+      await page.waitForFunction(() => window.LT?.track && LT.engine.audio.readyState >= 1 && !LT.engine.audio.seeking);
+      assert.deepEqual(await page.evaluate(async id => {
+        const lib = await import('/js/library.js');
+        await lib.patchTrack(id, { title: 'Recovered' });
+        return [document.querySelectorAll('iframe[hidden]').length, window.snapshots,
+          document.querySelector('#btnFiles').hidden, document.querySelector('#btnPlay').disabled,
+          (await lib.getTrack(id)).title];
+      }, imported.id), [1, 2, true, false, 'Recovered']);
       await page.goto(base);
       assert.equal(await page.evaluate(async ({ id, file }) => {
-        await (await import('/js/library.js')).removeTrack(id);
+        const lib = await import('/js/library.js');
+        if ((await lib.getTrack(id)).title !== 'Recovered') throw Error('recovered writes missing in the original library');
+        await lib.removeTrack(id);
         const directory = await (await navigator.storage.getDirectory()).getDirectoryHandle('lingua-library');
         try { await directory.getFileHandle(file); return false; }
         catch (error) { return error.name === 'NotFoundError'; }

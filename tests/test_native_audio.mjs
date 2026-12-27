@@ -1134,6 +1134,58 @@ test('video PiP, background, errors, source change and release retire inline fra
   assert.equal(h.video.paused, true);
 });
 
+test('a disconnected iOS first frame reopens only the cached picture, once and only in foreground', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  for (const situation of ['lost', 'late-loss', 'background', 'healthy', 'loaded', 'released']) {
+    const h = harness(t, {}, { video: true });
+    const { w, audio, video, calls } = h;
+    w.LinguaNative = { platform: 'ios', convertFileSrc: path => 'capacitor://localhost' + path };
+    Object.defineProperty(video, 'readyState', { configurable: true, value: 0 });
+    const visibility = hidden => {
+      Object.defineProperty(w.document, 'hidden', { configurable: true, value: hidden });
+      w.document.dispatchEvent(new w.Event('visibilitychange'));
+    };
+    let loads = 0;
+    video.load = () => loads++;
+    const begin = h.bridge.begin;
+    h.bridge.begin = async options => { await begin(options); return { hit: true }; };
+    await audio.attach({ cacheKey: 'hit', size: 3, chunks() { assert.fail('read on hit'); } },
+      { id: 'lesson', audio: { name: 'lesson.mp4' } });
+    audio.currentTime = 19;
+    await flush();
+    if (situation === 'background') visibility(true);
+    if (situation === 'loaded') video.dispatchEvent(new w.Event('loadeddata'));
+    if (situation === 'released') await audio.release();
+    const previous = loads, session = audio.src;
+    if (situation !== 'healthy' && situation !== 'late-loss') w.sessionStorage.clear();
+    t.mock.timers.tick(1999);
+    assert.equal(loads, previous);
+    if (situation === 'late-loss') {
+      w.sessionStorage.clear();
+      t.mock.timers.tick(2000);
+    }
+    if (situation === 'background') {
+      t.mock.timers.tick(60000);
+      assert.equal(loads, previous);
+      visibility(false);
+      await flush();
+    }
+    t.mock.timers.tick(10000);
+    const retried = situation === 'lost' || situation === 'late-loss' || situation === 'background';
+    assert.equal(loads, previous + Number(retried), situation);
+    assert.equal(audio.src, session);
+    assert.equal(calls.filter(([name]) => name === 'begin').length, 1);
+    if (retried) {
+      Object.defineProperty(video, 'readyState', { configurable: true, value: 4 });
+      video.dispatchEvent(new w.Event('loadeddata'));
+      await flush();
+      assert.equal(video.currentTime, 19);
+      assert.equal(audio.currentTime, 19);
+      assert.equal(audio.paused, true);
+    }
+  }
+});
+
 test('a cache hit reads no bytes, then a history restore rechecks the source and rebuilds on a miss', async (t) => {
   const next = { cacheKey: 'new', size: 3, async *chunks() { yield new Uint8Array([2, 3, 4]); } };
   const h = harness(t, {}, { video: true, reloadSource: async () => next });

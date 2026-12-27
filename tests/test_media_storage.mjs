@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { beforeEach, test } from 'node:test';
 import { createFakeIndexedDB } from './idb_fake.mjs';
+import { retryMediaRead } from '../web/js/media.js';
 
 const db = globalThis.indexedDB = createFakeIndexedDB();
 globalThis.IDBKeyRange = { bound: (lo, hi) => ({ includes: (key) => key >= lo && key <= hi }) };
@@ -194,6 +195,58 @@ test('a missing OPFS file can be repaired, access failures are distinct from mis
   assert.equal(await (await lib.audioBlob(id)).text(), 'restored');
   navigator.storage.getDirectory = async () => { throw new DOMException('denied', 'NotAllowedError'); };
   await assert.rejects(lib.audioBlob(id), { name: 'NotAllowedError' });
+});
+
+for (const shared of [false, true]) {
+  test(`playback confirms absent names and reopens stale OPFS snapshots (shared=${shared})`, async (t) => {
+    const record = await lib.createTrack(file());
+    const lookup = dir.getFileHandle;
+    const read = () => lib.playbackSource(record, { shared });
+    const get = t.mock.method(dir, 'getFileHandle');
+    get.mock.mockImplementationOnce(async () => { throw missing(); });
+    assert.equal((await read()).size, 5);
+    assert.equal(get.mock.callCount(), 2, 'a single missing name is not proof of deletion');
+    get.mock.mockImplementationOnce(async () => ({ getFile: async () => { throw missing(); } }));
+    assert.equal((await retryMediaRead(read)).size, 5);
+    get.mock.mockImplementation(async () => ({ getFile: async () => { throw missing(); } }));
+    await assert.rejects(retryMediaRead(read), { name: 'NotFoundError' });
+    assert.equal(get.mock.callCount(), 6);
+    get.mock.mockImplementation(lookup);
+    dir.files.clear();
+    assert.ok(!await read());
+    assert.equal(get.mock.callCount(), 8, 'two independent lookups confirm absence');
+    assert.equal((await lib.getTrack(record.id)).audio.missing, undefined);
+    await store.del('tracks', record.id);
+    await assert.rejects(read(), /已移除/);
+  });
+}
+
+test('an inaccessible OPFS root never means the track is missing, and permission failures are not retried', async (t) => {
+  const record = await lib.createTrack(file());
+  const root = t.mock.method(navigator.storage, 'getDirectory', async () => { throw missing(); });
+  const read = () => lib.playbackSource(record);
+  await assert.rejects(retryMediaRead(read), { name: 'NotFoundError' });
+  assert.equal(root.mock.callCount(), 2);
+  root.mock.mockImplementation(async () => { throw new DOMException('denied', 'NotAllowedError'); });
+  await assert.rejects(retryMediaRead(read), { name: 'NotAllowedError' });
+  assert.equal(root.mock.callCount(), 3);
+});
+
+test('zero-length snapshots and short slices are reread without changing the OPFS manifest', async (t) => {
+  const record = await lib.createTrack(file('sample', 'lesson.mp4'));
+  const manifest = await store.get('audio', record.id);
+  const lookup = t.mock.method(dir, 'getFileHandle');
+  lookup.mock.mockImplementationOnce(async () => ({ getFile: async () => new File([], 'stale.mp4') }));
+  assert.equal((await retryMediaRead(() => lib.playbackSource(record))).size, 6);
+  const snapshot = dir.files.get(manifest.file);
+  t.mock.method(snapshot, 'slice').mock.mockImplementationOnce(() => new Blob(['s']));
+  const bytes = await retryMediaRead(async () => {
+    const source = await lib.playbackSource(record, { shared: true });
+    return (await source.chunks().next()).value;
+  });
+  assert.equal(new TextDecoder().decode(bytes), 'sample');
+  assert.equal(lookup.mock.callCount(), 4);
+  assert.deepEqual(await store.get('audio', record.id), manifest);
 });
 
 test('unavailable OPFS keeps the chunk fallback, old Blobs and small quota-constrained tracks playable', async () => {

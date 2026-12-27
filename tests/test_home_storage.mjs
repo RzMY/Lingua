@@ -79,6 +79,39 @@ test('home reloads only on an explicit tap after a WebKit disconnect and recover
   assert.equal(recovered.reloads, 0);
 });
 
+test('a stale home document replaces its disconnected factory without flashing an error or disturbing a draft', async (t) => {
+  const h = await home(t);
+  const card = h.find('.card');
+  const errorStates = [];
+  new h.w.MutationObserver(() => {
+    if (!h.blank.hidden) errorStates.push(h.blank.textContent);
+  }).observe(h.blank, { attributes: true, childList: true });
+  const primary = h.db.open.bind(h.db);
+  const fresh = { open(...args) {
+    h.db.openError = null;
+    return primary(...args);
+  } };
+  Object.defineProperty(h.w.HTMLIFrameElement.prototype, 'contentWindow', { get: () => ({ indexedDB: fresh }) });
+  h.find('.card-a').click();
+  h.find('.menu-i').click();
+  const title = h.find('.is-renaming .card-t');
+  title.textContent = 'Typing';
+  await h.resume(lost());
+  const frame = h.find('iframe');
+  assert.ok(frame.hidden && !frame.hasAttribute('src'));
+  assert.equal(h.find('.is-renaming .card-t'), title);
+  assert.equal(title.textContent, 'Typing');
+  title.dispatchEvent(new h.w.Event('blur'));
+  await settle();
+  assert.equal(h.db.data.get('tracks').get('id').v.title, 'Typing');
+  await h.resume(lost());
+  assert.equal(frame.isConnected, false);
+  assert.equal(h.w.document.querySelectorAll('iframe').length, 1);
+  assert.equal(h.find('.card'), card);
+  assert.deepEqual(errorStates, []);
+  assert.equal(h.reloads, 0);
+});
+
 test('ordinary failures keep their own messages and retry in the same document', async (t) => {
   const h = await home(t);
   for (const [error, message] of [

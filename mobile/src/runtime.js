@@ -8,6 +8,7 @@ import { Share } from '@capacitor/share';
 import { NativeUpdateRequiredError, UpdateManager } from './update.js';
 import { nativeStyles } from './ui.js';
 import { errorMessage } from '../../web/js/errors.js';
+import { watchSessionLoss } from '../../web/js/native.js';
 import { CHANNELS, CHANNEL_KEY, OWN_KEY, DEV_KEY, PREVIOUS_CHANNEL_KEY, normalizeSource, sourceKey, fetchSourceManifest, releasePage } from './channels.js';
 
 const NativeMedia = registerPlugin('NativeMedia');
@@ -243,6 +244,47 @@ async function exportFile(blob, name, signal) {
     if (!shared || Capacitor.getPlatform() !== 'android') await Filesystem.deleteFile({ directory, path }).catch(() => {});
   }
 }
+
+// Capacitor on iOS clears plugin listeners on navigation. A cached document
+// keeps its JS listeners but needs a new native subscription before restoring
+// the player, in particular for the async completion of the initial seek.
+async function listen(plugin, name, handler) {
+  let subscription = await plugin.addListener(name, handler);
+  if (Capacitor.getPlatform() !== 'ios') return;
+  window.addEventListener('pageshow', (event) => {
+    if (!event.persisted) return;
+    try {
+      const remove = subscription?.remove?.();
+      if (remove?.catch) remove.catch(() => {});
+    } catch { /* A cleared Capacitor handle is already gone. */ }
+    let pending;
+    try { pending = plugin.addListener(name, handler); }
+    catch (error) { console.warn('Native listener', error); return; }
+    Promise.resolve(pending)
+      .then((next) => { subscription = next; })
+      .catch(error => console.warn('Native listener', error));
+  });
+}
+
+// If WebKit loses its storage process during import("./js/main.js"), that
+// promise can stay pending forever. Only a lost session marker AND a stalled
+// iOS entry point can restart a fresh navigation, never a mounted player.
+function watchPlayerStartup() {
+  if (Capacitor.getPlatform() !== 'ios' || !location.pathname.endsWith('/player.html')) return;
+  return watchSessionLoss('lingua.native.player-starting', () => {
+    if (panel?.open || updatePanel?.open || updating || changingFrontend) return false;
+    // Navigation timing survives the loss of sessionStorage. A reload or a
+    // restored history entry must never authorize another automatic reload.
+    if (performance.getEntriesByType?.('navigation')[0]?.type === 'navigate') {
+      location.reload();
+      return;
+    }
+    const box = document.getElementById('readerState');
+    box.replaceChildren(node('b', '播放页未能启动'), button('重新加载播放页', () => location.reload(), 'btn btn-main'));
+    box.hidden = false;
+  }, { repeat: true });
+}
+
 async function initialize() {
   if (!Capacitor.isNativePlatform()) return;
   const style = node('style');
@@ -286,13 +328,13 @@ async function initialize() {
     fetchManifest: (selected, signal) => fetchSourceManifest(selected, (url) => getJson(url, signal)),
     getNativeInfo: async () => ({ platform: Capacitor.getPlatform(), build: (await App.getInfo()).build }),
     save, state, currentVersion: version });
-  let marked = false;
+  let marked = false, stopStartup;
   let speechAudio = null, speechVoices = [], speechPCM = false, speechExport = false;
   if (Capacitor.isPluginAvailable('SpeechAudio')) {
     try {
       const capabilities = await SpeechAudio.capabilities();
       if (capabilities.pcmVolume === true) {
-        await SpeechAudio.addListener('stateChanged', (detail) => window.dispatchEvent(new CustomEvent('native-speech-state', { detail })));
+        await listen(SpeechAudio, 'stateChanged', (detail) => window.dispatchEvent(new CustomEvent('native-speech-state', { detail })));
         speechAudio = SpeechAudio;
         speechVoices = capabilities.voices || [];
         speechPCM = capabilities.externalPCM === true;
@@ -302,7 +344,7 @@ async function initialize() {
   }
   const audioPlayer = Capacitor.isPluginAvailable('AudioPlayer') ? AudioPlayer : null;
   if (audioPlayer) {
-    await audioPlayer.addListener('stateChanged', (detail) => window.dispatchEvent(new CustomEvent('native-audio-state', { detail })));
+    await listen(audioPlayer, 'stateChanged', (detail) => window.dispatchEvent(new CustomEvent('native-audio-state', { detail })));
   }
   // Build 7 has audio only. Hot-updated JS must not send new video/volume
   // commands to that binary, even though the AudioPlayer plugin exists.
@@ -332,7 +374,7 @@ async function initialize() {
     return captionProbe;
   };
   if (captionPluginAvailable) {
-    await CaptionPip.addListener('stateChanged', (detail) => window.dispatchEvent(new CustomEvent('native-caption-pip', { detail })));
+    await listen(CaptionPip, 'stateChanged', (detail) => window.dispatchEvent(new CustomEvent('native-caption-pip', { detail })));
     await refreshCaptionPip();
   }
   window.LinguaNative = {
@@ -346,6 +388,7 @@ async function initialize() {
     refreshCaptionPip,
     async markReady() {
       if (marked) return; marked = true;
+      stopStartup?.();
       await CapacitorUpdater.notifyAppReady();
       await SplashScreen.hide();
       if (location.hash === '#native-settings') settings();
@@ -397,7 +440,7 @@ async function initialize() {
     if (!window.dispatchEvent(new CustomEvent('native-back', { cancelable: true }))) return;
     if (canGoBack) history.back(); else App.minimizeApp();
   });
-  await App.addListener('appStateChange', async ({ isActive }) => {
+  await listen(App, 'appStateChange', async ({ isActive }) => {
     window.dispatchEvent(new CustomEvent('native-app-state', { detail: { active: isActive } }));
     if (!isActive) return;
     syncPresentation(true);
@@ -414,6 +457,7 @@ async function initialize() {
     await NativeMedia.addListener('pipChanged', (detail) => window.dispatchEvent(new CustomEvent('native-pip', { detail })));
   }
   window.addEventListener('hashchange', () => { if (location.hash === '#native-settings') settings(); });
+  stopStartup = watchPlayerStartup();
 }
 export const ready = initialize().catch(async (error) => {
   console.error('Native startup failed', error);

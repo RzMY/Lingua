@@ -1,13 +1,26 @@
 /** HTMLMediaElement-shaped clock/control adapter for the iOS AVPlayer bridge. */
 import { clamp, randomId } from './util.js';
 import { errorMessage } from './errors.js';
+import { retryMediaRead } from './media.js';
 
 const CHUNK = 384 * 1024;
 const playbackFailed = (value) => value?.code === 'AUDIO_RESET' || value?.code === 'AUDIO_DECODE';
-const base64 = (blob) => new Promise((resolve, reject) => {
+const base64 = (blob, signal) => new Promise((resolve, reject) => {
+  signal.throwIfAborted();
+  if (!blob.size) { reject(new DOMException('Empty media slice', 'NotReadableError')); return; }
   const reader = new FileReader();
-  reader.onload = () => resolve(String(reader.result).split(',')[1]);
-  reader.onerror = () => reject(reader.error || Error('无法读取音频'));
+  // A reader owned by a dead storage process may never deliver an event.
+  // Unblock the upload immediately when its session is released.
+  const cancel = () => { reject(signal.reason); reader.abort(); };
+  signal.addEventListener('abort', cancel, { once: true });
+  reader.onloadend = () => signal.removeEventListener('abort', cancel);
+  reader.onload = () => {
+    const data = String(reader.result).split(',')[1];
+    if (data) resolve(data);
+    else reject(new DOMException('Empty media read', 'NotReadableError'));
+  };
+  reader.onerror = () => reject(reader.error || new DOMException('Media read failed', 'NotReadableError'));
+  reader.onabort = () => reject(new DOMException('Media read interrupted', 'NotReadableError'));
   reader.readAsDataURL(blob);
 });
 
@@ -29,7 +42,7 @@ export class NativeAudio extends EventTarget {
     document.addEventListener('visibilitychange', () => this._visibilityChanged());
     window.addEventListener('pagehide', (event) => {
       // Library-backed sessions can reopen the file instead of pinning it across history entries.
-      if (this._record && event.persisted !== false) {
+      if (this._record && this.readyState && event.persisted !== false && !this._detached) {
         this._detached = { record: this._record, blob: reloadSource ? null : this._blob,
           position: this.currentTime, rate: this._rate, loop: this._loop };
       }
@@ -45,13 +58,21 @@ export class NativeAudio extends EventTarget {
     try {
       // Re-read the manifest on every history restore. A file may have been
       // replaced or evicted while this document was frozen.
-      const blob = saved.blob || await reloadSource(saved.record);
+      const restore = async () => {
+        if (generation !== this._generation) return;
+        const blob = saved.blob || await reloadSource(saved.record);
+        if (generation !== this._generation) return;
+        if (!blob) throw Object.assign(new Error('原媒体文件缺失，请补充文件'), { code: 'MEDIA_MISSING' });
+        const loading = this.attach(blob, saved.record);
+        generation = this._generation;
+        // If another pagehide interrupts this upload, keep the original clock.
+        this._detached = saved;
+        await loading;
+      };
+      if (saved.blob) await restore();
+      else await retryMediaRead(restore);
       if (generation !== this._generation) return;
-      if (!blob) throw new Error('原媒体文件已移除，请重新选择');
-      const loading = this.attach(blob, saved.record);
-      generation = this._generation;
-      await loading;
-      if (generation !== this._generation) return;
+      this._detached = null;
       this.playbackRate = saved.rate; this.currentTime = saved.position; this.setLoop(saved.loop);
     } catch (error) {
       if (generation === this._generation) this._fail(error);
@@ -61,8 +82,11 @@ export class NativeAudio extends EventTarget {
   get nativeSession() { return this.src; }
   _visibilityChanged() { if (!document.hidden && this._appActive) void this.refresh(); }
   get currentTime() {
+    // A cached restore may be interrupted before the replacement session has
+    // metadata. Keep the old clock visible to the progress saver in that gap.
+    const position = this._detached && !this.readyState ? this._detached.position : this._position;
     const advance = !this.paused && !this._waiting && !this.seeking ? (performance.now() - this._anchor) / 1000 * this._rate : 0;
-    return clamp(this._position + advance, 0, Number.isFinite(this.duration) ? this.duration : Infinity);
+    return clamp(position + advance, 0, Number.isFinite(this.duration) ? this.duration : Infinity);
   }
   set currentTime(value) {
     if (!Number.isFinite(value) || playbackFailed(this.error)) return;
@@ -154,15 +178,19 @@ export class NativeAudio extends EventTarget {
         await this._stageVideo(blob, record, session, controller.signal, onStage);
       } else {
         const source = await this._playbackSource(blob, record, controller.signal); current();
+        if (!source.blob.size) throw new DOMException('Empty media snapshot', 'NotReadableError');
         await this.bridge.begin({ session, size: source.blob.size, title: record.title || 'Lingua',
           extension: source.extension });
+        current();
         // Encode the next bounded chunk while the bridge writes the current one.
         // Keep writes ordered and retain at most two chunks, even for large files.
-        let next = source.blob.size ? base64(source.blob.slice(0, CHUNK)) : null;
+        let next = base64(source.blob.slice(0, CHUNK), controller.signal);
+        next?.catch(() => {}); // pagehide can invalidate even the first pending read
         for (let offset = 0; offset < source.blob.size; offset += CHUNK) {
           current();
           const data = await next; current();
-          next = offset + CHUNK < source.blob.size ? base64(source.blob.slice(offset + CHUNK, offset + CHUNK * 2)) : null;
+          next = offset + CHUNK < source.blob.size
+            ? base64(source.blob.slice(offset + CHUNK, offset + CHUNK * 2), controller.signal) : null;
           // A bridge failure can leave this read unconsumed; still observe its rejection.
           next?.catch(() => {});
           await this.bridge.append({ session, offset, data });
@@ -174,6 +202,9 @@ export class NativeAudio extends EventTarget {
       if (shared) this._setCachedVideo(state.path);
       this._emit('loadedmetadata'); this._emit('canplay');
     } catch (error) {
+      // Replacement and pagehide already released this session. A second
+      // release can lose its callback when Capacitor switches documents.
+      current();
       controller.abort();
       await this.bridge.release({ session }).catch(() => {});
       current();
@@ -196,7 +227,7 @@ export class NativeAudio extends EventTarget {
       for (let i = 0; i < view.length; i += CHUNK) {
         signal.throwIfAborted();
         const part = view.subarray(i, i + CHUNK);
-        const data = part.toBase64 ? part.toBase64() : await base64(new Blob([part]));
+        const data = part.toBase64 ? part.toBase64() : await base64(new Blob([part]), signal);
         signal.throwIfAborted();
         await this.bridge.append({ session, offset, data });
         signal.throwIfAborted();

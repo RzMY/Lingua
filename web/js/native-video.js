@@ -1,6 +1,8 @@
 /** AVPlayer owns sound/time; the permanently muted video renders foreground/PiP frames. */
 import { NativeAudio } from './native-audio.js';
 import { extractMp4Audio } from './mp4-audio.js';
+import { mediaReadFailed } from './media.js';
+import { watchSessionLoss } from './native.js';
 
 const SEEK_INTERVAL = 1500;
 const SOFT_DRIFT = 0.08;
@@ -84,6 +86,7 @@ export class NativeVideo extends NativeAudio {
     video.addEventListener('error', () => this._clearFrame());
     video.addEventListener('loadedmetadata', () => this._syncVideo());
     video.addEventListener('loadeddata', () => {
+      this._stopFirstFrameWatch?.();
       // Muting alone leaves WebKit running a second audio clock. Its track
       // list can still be empty at loadedmetadata. AVPlayer owns all sound.
       const tracks = video.audioTracks;
@@ -318,7 +321,8 @@ export class NativeVideo extends NativeAudio {
       const { file } = await extractMp4Audio(input, { signal });
       if (file.size < blob.size) return { blob: file, extension: 'm4a' };
     } catch (error) {
-      if (signal.aborted) throw error;
+      if (signal.aborted || mediaReadFailed(error)
+          || ['NotAllowedError', 'SecurityError', 'QuotaExceededError'].includes(error?.name)) throw error;
       // Fragmented MP4 / other codecs still use AVPlayer's original-file path.
     }
     return original;
@@ -328,6 +332,15 @@ export class NativeVideo extends NativeAudio {
     const url = path && window.LinguaNative?.convertFileSrc(path);
     if (!url) throw Error('无法获取本地视频地址，请重试');
     this._loadVideo(url);
+    // The native session can already be seeking or playing while WebKit is
+    // waiting for the first byte range. Reopen only the muted local picture.
+    if (window.LinguaNative.platform === 'ios' && this.video.readyState < 2) {
+      this._stopFirstFrameWatch = watchSessionLoss('lingua.native.first-frame', () => {
+        if (this._url !== url || this.video.readyState >= 2) return;
+        this._needsAlign = true;
+        this.video.load();
+      }, { repeat: true });
+    }
   }
   _loadVideo(url) {
     this._url = url;
@@ -359,6 +372,7 @@ export class NativeVideo extends NativeAudio {
     try { await super.play(); } finally { this._syncVideo(); }
   }
   _clearVideo() {
+    this._stopFirstFrameWatch?.();
     this._clearFrame();
     ++this._resumeEpoch; this._refreshing = false; this._visualRequest = null; this._needsAlign = true; this._coverOnAlign = false;
     this._visualPlaying = false; this._visualSeek = null; this.video.pause(); this.video.removeAttribute('src'); this.video.load();

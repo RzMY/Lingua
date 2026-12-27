@@ -14,3 +14,16 @@ export function isMediaFile(file) {
   return /^(audio|video)\//i.test(file?.type || '')
     || VIDEO_EXT.test(file?.name || '') || AUDIO_EXT.test(file?.name || '');
 }
+
+export const mediaReadFailed = (error) =>
+  error?.name === 'NotReadableError' || error?.name === 'NotFoundError';
+
+// WebKit can invalidate a Blob even after IndexedDB has reconnected. Retry the
+// whole source operation once, including a fresh lookup and a new bridge session.
+export async function retryMediaRead(read) {
+  try { return await read(); }
+  catch (error) {
+    if (!mediaReadFailed(error) && error?.code !== 'STORE_CONNECTION_LOST') throw error;
+    return read();
+  }
+}
