@@ -39,7 +39,7 @@ const mem = new Map(STORES.map((s) => [s, new Map()]));
 let degraded = false;
 let conn = null, current = null;   // 打开中或已打开的连接 Promise / 已打开的连接
 let recoveryFrame = null;
-let opened = false;                // 本文档成功打开过: 之后的失败都按临时故障处理
+let canDegrade = true;             // 一旦连过库或确认服务故障, 本页后续只能重连原库
 const MEMORY = Symbol('memory');   // transact 的结果: 本次走内存降级
 const REPLAY = Symbol('replay');   // 事务被页面冻结打断, 恢复后重跑
 
@@ -171,12 +171,19 @@ function openDatabase(factory, recovering = false) {
 async function openConnection() {
   try { return await openDatabase(indexedDB); }
   catch (cause) {
-    if (!frozen && serverError(cause)) {
+    if (serverError(cause)) {
+      canDegrade = false;
+      if (frozen) throw cause;
       try { return await openDatabase(indexedDB); }
-      catch (next) { cause = next; }
+      catch (next) {
+        // An aborted probe doesn't mean the caller cancelled the original operation.
+        if (next?.name !== 'AbortError') cause = next;
+      }
     }
     const error = storeFailure(cause, 'open');
-    if (error?.code !== 'STORE_CONNECTION_LOST' || frozen || !globalThis.document?.body) throw error;
+    if (error?.code !== 'STORE_CONNECTION_LOST') throw error;
+    canDegrade = false;
+    if (frozen || !globalThis.document?.body) throw error;
     recoveryFrame?.remove();
     recoveryFrame = null;
     const frame = document.createElement('iframe');
@@ -193,21 +200,19 @@ async function openConnection() {
   }
 }
 
-// Share recovery with all pending transactions. A server fault, even on the
-// first open, must never switch this document to an empty memory library.
+// Share recovery with all pending transactions.
 function connect() {
   if (conn) return conn;
   const startedAt = epoch;
   const attempt = openConnection().then((db) => {
     db.onversionchange = () => retire(db);
     db.onclose = () => forget(db);
-    opened = true;
+    canDegrade = false;
     if (conn === attempt) current = db;
     return db;
   }).catch((error) => {
     if (conn === attempt) conn = null;
-    if (!opened && startedAt === epoch && !serverError(error) && error?.name !== 'StoreBusyError'
-        && error?.code !== 'STORE_CONNECTION_LOST') degraded = true;
+    if (canDegrade && startedAt === epoch && error?.name !== 'StoreBusyError') degraded = true;
     throw error;
   });
   conn = attempt;

@@ -206,6 +206,9 @@ test('WebKit connection loss on first open never redirects reads or writes to an
   assert.equal(fresh.isDegraded(), false);
   await assert.rejects(fresh.values('tracks', { strict: true }), failure);
   assert.equal(fake.opens, opens + 2, 'each explicit retry opens once');
+  fake.openError = new DOMException('Reopening aborted', 'AbortError');
+  await assert.rejects(fresh.values('tracks', { strict: true }), fake.openError);
+  assert.equal(fresh.isDegraded(), false);
   fake.openError = null;
   assert.equal(await fresh.get('tracks', 'k1', { strict: true }), 4);
 });
@@ -254,6 +257,36 @@ test('a WebKit server error during the first open gets a bounded recheck and nev
   fake.openError = null;
   assert.equal(await fresh.get('tracks', 'k1', { strict: true }), 4);
 });
+
+for (const name of ['AbortError', 'InvalidStateError']) {
+  test(`a first-open server fault followed by ${name} cannot redirect reads or writes to memory`, async (t) => {
+    const key = 'mixed-existing';
+    await store.writeBatch({ tracks: [{ key, value: 42 }] });
+    const fresh = await import(`../web/js/store.js?mixed-open-${name}`);
+    const internal = new DOMException('An internal error was encountered in the Indexed Database server.', 'UnknownError');
+    const retry = new DOMException('Recheck failed', name);
+    const errors = [internal, retry, retry];
+    const open = fake.open.bind(fake);
+    const opens = fake.opens;
+    t.mock.method(fake, 'open', (...args) => {
+      fake.openError = errors.shift() || null;
+      return open(...args);
+    });
+    const failure = name === 'AbortError' ? internal : retry;
+    await Promise.all([
+      assert.rejects(fresh.values('tracks', { strict: true }), failure),
+      assert.rejects(fresh.writeBatch({ tracks: [{ key, value: 99 }] }), failure),
+    ]);
+    assert.equal(fake.opens, opens + 2);
+    assert.equal(fresh.isDegraded(), false);
+    // A manual retry can reach the same unavailable service before it recovers.
+    await assert.rejects(fresh.get('tracks', key, { strict: true }), retry);
+    assert.equal(fresh.isDegraded(), false);
+    assert.equal(await fresh.get('tracks', key, { strict: true }), 42);
+    await fresh.writeBatch({ tracks: [{ key, value: 43 }] });
+    assert.equal(await store.get('tracks', key, { strict: true }), 43);
+  });
+}
 
 test('transaction disconnects get one reconnect attempt before reporting the failing phase', async () => {
   const cause = new DOMException('Connection to Indexed Database server lost', 'UnknownError');
