@@ -18,13 +18,30 @@ export function isMediaFile(file) {
 export const mediaReadFailed = (error) =>
   error?.name === 'NotReadableError' || error?.name === 'NotFoundError';
 
-// A stale WebKit snapshot or an evicted, undecodable cache hit needs a fresh
-// lookup and bridge session. Never retry a decode failure on the original.
+// Only local source changes cancel work silently. The bridge can also reject
+// the session that JS still owns with AUDIO_STALE.
+export class AudioChangedError extends Error {
+  constructor() {
+    super('Audio changed');
+    this.name = 'AbortError';
+    this.code = 'AUDIO_STALE';
+  }
+}
+
+// A stale snapshot and an evicted cache hit can occur on the same load.
+// Reopen once for each cause, never for a decode failure on the original.
 export async function retryMediaRead(read) {
-  try { return await read(); }
-  catch (error) {
-    const badCache = error?.code === 'AUDIO_DECODE' && error.cacheHit;
-    if (!badCache && !mediaReadFailed(error) && error?.code !== 'STORE_CONNECTION_LOST') throw error;
-    return read();
+  let retriedRead = false, retriedCache = false;
+  for (;;) {
+    try { return await read(); }
+    catch (error) {
+      if (error?.code === 'AUDIO_DECODE') {
+        if (!error.cacheHit || retriedCache) throw error;
+        retriedCache = true;
+      } else {
+        if (retriedRead || (!mediaReadFailed(error) && error?.code !== 'STORE_CONNECTION_LOST')) throw error;
+        retriedRead = true;
+      }
+    }
   }
 }

@@ -439,3 +439,106 @@ test('web history before metadata cannot overwrite or stage the initial seek', a
   h.visit('pagehide');
   assert.equal(JSON.parse(h.w.localStorage.getItem('linguatrack.positions.v1')).lesson.position, 8.9);
 });
+
+test('a pending web seek survives pagehide and only saves after seeked', async (t) => {
+  const h = await player(t, { native: false });
+  Object.defineProperty(h.media, 'seeking', { value: true, writable: true });
+  h.media.dispatchEvent(new h.w.Event('loadedmetadata'));
+  assert.equal(h.media.currentTime, 8.9);
+  h.media.currentTime = 0;
+  h.media.dispatchEvent(new h.w.Event('pause'));
+  await settle();
+  h.visit('pagehide');
+  assert.equal(h.db.data.get('tracks').get('lesson').v.position, 8.9);
+  assert.equal(h.w.localStorage.getItem('linguatrack.positions.v1'), null);
+  h.visit('pageshow');
+  await settle();
+  h.media.dispatchEvent(new h.w.Event('loadedmetadata'));
+  assert.equal(h.media.currentTime, 8.9);
+  h.media.seeking = false;
+  h.media.dispatchEvent(new h.w.Event('seeked'));
+  h.visit('pagehide');
+  assert.equal(JSON.parse(h.w.localStorage.getItem('linguatrack.positions.v1')).lesson.position, 8.9);
+});
+
+for (const native of [false, true]) {
+  test(`a late transcript cannot erase the retry action after an aborted restore (native=${native})`, async (t) => {
+    let abort = false;
+    const h = await player(t, { native, holdData: true, abortAudio: () => abort });
+    h.visit('pagehide');
+    abort = true;
+    h.visit('pageshow');
+    await settle();
+    assert.match(h.box.textContent, /本地数据读取中断/);
+    assert.equal(h.w.LT.track, null);
+    h.releaseData();
+    await settle();
+    assert.ok(h.w.LT.track);
+    assert.equal(h.find('#btnPlay').disabled, true);
+    assert.equal(h.find('#btnFiles').hidden, true);
+    assert.equal(h.box.querySelector('button')?.textContent, '重试');
+    h.box.querySelector('button').click();
+    assert.equal(h.calls.at(-1), 'reload');
+  });
+
+  test(`a successful second restore clears retry even before the transcript arrives (native=${native})`, async (t) => {
+    let abort = false;
+    const h = await player(t, { native, holdData: true, abortAudio: () => abort });
+    for (abort of [true, false]) {
+      h.visit('pagehide');
+      h.visit('pageshow');
+      await settle();
+      assert.equal(h.w.LT.track, null);
+      assert.equal(!!h.box.querySelector('button'), abort);
+    }
+    assert.equal(h.find('#viewport').hidden, false);
+    assert.equal(h.find('#btnPlay').disabled, false);
+    h.releaseData();
+    await settle();
+    if (!native) h.media.dispatchEvent(new h.w.Event('loadedmetadata'));
+    assert.equal(h.box.hidden, true);
+    assert.equal(h.media.currentTime, 8.9);
+  });
+}
+
+for (const initial of [true, false]) {
+  test(`a reset during a native resume seek preserves progress (initial=${initial})`, async (t) => {
+    const h = await player(t, { video: true, holdData: initial });
+    const position = initial ? 8.9 : 22;
+    if (initial) {
+      h.visit('pagehide');
+      h.visit('pageshow');
+    } else {
+      h.media.currentTime = position;
+    }
+    await settle();
+    const bridge = h.w.LinguaNative.audioPlayer;
+    const command = bridge.command;
+    let interrupted;
+    bridge.command = async options => {
+      if (options.action !== 'seek' || interrupted) return command(options);
+      interrupted = options;
+      const state = { session: options.session, revision: options.revision, serial: 99,
+        event: 'error', code: 'AUDIO_RESET', position: 0, ready: false, duration: 60, rate: 1, paused: true };
+      h.w.dispatchEvent(new h.w.CustomEvent('native-audio-state', { detail: state }));
+      throw Object.assign(new Error('reset'), { code: state.code, data: { state } });
+    };
+    if (initial) h.releaseData();
+    else {
+      h.visit('pagehide');
+      h.visit('pageshow');
+    }
+    await settle();
+    assert.equal(interrupted?.position, position);
+    assert.equal(h.media.error.code, 'AUDIO_RESET');
+    assert.equal(h.db.data.get('tracks').get('lesson').v.position, position);
+    h.visit('pagehide');
+    const staged = JSON.parse(h.w.localStorage.getItem('linguatrack.positions.v1'))?.lesson?.position;
+    assert.equal(staged, initial ? undefined : position);
+    h.visit('pageshow');
+    await settle();
+    assert.equal(h.media.currentTime, position);
+    assert.equal(h.media.error, null);
+    assert.equal(h.db.data.get('tracks').get('lesson').v.position, position);
+  });
+}

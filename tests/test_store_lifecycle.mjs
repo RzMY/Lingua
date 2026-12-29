@@ -240,6 +240,22 @@ test('a recovery context cannot create an empty library, even on concurrent firs
   assert.equal(await fresh.get('tracks', 'k1', { strict: true }), 4);
 });
 
+test('an aborted first open leaves subsequent reads and writes on the original database', async () => {
+  const key = 'existing';
+  await store.writeBatch({ tracks: [{ key, value: 42 }] });
+  const fresh = await import('../web/js/store.js?first-open-abort');
+  fake.openError = new DOMException('The operation was aborted.', 'AbortError');
+  await Promise.all([
+    assert.rejects(fresh.values('tracks', { strict: true }), fake.openError),
+    assert.rejects(fresh.writeBatch({ tracks: [{ key, value: 99 }] }), fake.openError),
+  ]);
+  assert.equal(fresh.isDegraded(), false);
+  fake.openError = null;
+  assert.equal(await fresh.get('tracks', key, { strict: true }), 42);
+  await fresh.writeBatch({ tracks: [{ key: 'new', value: 43 }] });
+  assert.equal(await store.get('tracks', 'new', { strict: true }), 43);
+});
+
 test('a WebKit server error during the first open gets a bounded recheck and never makes the library look empty', async (t) => {
   const fresh = await import('../web/js/store.js?first-open-server-error');
   const internal = new DOMException('An internal error was encountered in the Indexed Database server', 'UnknownError');

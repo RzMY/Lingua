@@ -28,7 +28,7 @@ import { DelayedRevealProgress } from './delayed-reveal.js';
 import { VirtualList } from './virtual.js';
 import { Engine } from './engine.js';
 import { setupPlayer } from './player.js';
-import { mediaKind, retryMediaRead } from './media.js';
+import { AudioChangedError, mediaKind, retryMediaRead } from './media.js';
 import { setupVideo } from './video-player.js';
 import { setupAudioPip } from './audio-pip.js';
 import { initSettings, setSetting, settings } from './settings.js';
@@ -499,7 +499,7 @@ function bindSourceLifecycle() {
         engine.kick();
       }, { once: true });
     } catch (error) {
-      if (current === generation) await showPlaybackError(error);
+      if (current === generation) await showPlaybackError(error, { restore: true });
     }
   });
 }
@@ -511,7 +511,8 @@ function updateFileState() {
   if (restoreFailed && (objUrl || record?.audio?.missing)) {
     restoreFailed = false;
     dom.viewport.hidden = false;
-    showTrackState();
+    if (track) showTrackState();
+    else showState('正在加载…');
   }
   dom.btnFiles.hidden = !record || (!record.audio?.missing && !record.transcript?.missing);
   dom.btnPlay.disabled = !objUrl;
@@ -693,7 +694,8 @@ function apply(next) {
     toast(savedPlace ? '已定位到收藏原文' : '字幕已变更，未找到收藏原文；收藏内容仍保留');
     entryFavorite = null;
   }
-  showTrackState();
+  // A transcript can finish after a failed history restore. Keep its retry action.
+  if (!restoreFailed) showTrackState();
   dom.btnPin.disabled = !next.S;
   dom.btnExplain.disabled = !next.S || next.raw.subtitleMode === 'plain';
   syncTranslate();
@@ -1247,8 +1249,8 @@ async function boot() {
   if (document.fonts && document.fonts.ready) document.fonts.ready.then(() => relayout(true));
 }
 
-async function showPlaybackError(error) {
-  if (!pageActive || error?.code === 'AUDIO_STALE') return;
+async function showPlaybackError(error, { restore = false } = {}) {
+  if (!pageActive || error instanceof AudioChangedError) return;
   if (error?.code === 'MEDIA_MISSING') {
     markMediaMissing();
     return;
@@ -1258,7 +1260,7 @@ async function showPlaybackError(error) {
   const failure = await playbackError(error, record?.id || query.get('track'));
   if (epoch !== pageEpoch) return;
   console.error('Player load failed', error, failure);
-  if (track) {
+  if (restore) {
     restoreFailed = true;
     dom.viewport.hidden = true;
   }

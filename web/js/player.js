@@ -94,16 +94,23 @@ export function setupPlayer(ctx) {
   // Only a positioned track owns the media clock. Metadata can arrive before
   // the transcript (and thus the initial seek), or the other way around.
   let currentId = '', pendingTrack = null;
+  const confirmPosition = () => {
+    if (pendingTrack?.source !== audio.src || !audio.src || audio.seeking || audio.error) return;
+    currentId = String(pendingTrack.id || '');
+    pendingTrack = null;
+    progress?.begin(currentId);
+  };
   const positionTrack = () => {
     if (!pendingTrack) return;
-    const { id, position, startAt } = pendingTrack;
-    pendingTrack = null;
+    const { position, startAt } = pendingTrack;
+    pendingTrack.source = audio.src;
     const explicit = Number.isFinite(startAt) && startAt >= 0;
     const at = explicit ? startAt : resumeAt(position, engine.track?.duration || audio.duration || 0);
     // WebKit needs an explicit first seek to show a paused video frame, even at zero.
     if (explicit || at > 0 || audio.tagName === 'VIDEO') engine.seek(at);
-    currentId = String(id || '');
-    progress?.begin(currentId);
+    // A seek can expose its target immediately but still fail. Keep the track
+    // pending until seeked so a new session can retry the original position.
+    confirmPosition();
   };
 
   const syncPlayback = () => {
@@ -127,13 +134,13 @@ export function setupPlayer(ctx) {
     engine.kick();
   });
   audio.addEventListener('ratechange', () => engine.kick());
-  audio.addEventListener('seeked', () => engine.kick());
+  audio.addEventListener('seeked', () => { confirmPosition(); engine.kick(); });
   audio.addEventListener('ended', () => {
     if (engine.repeat === 2) { engine.seek(0); media.play(); }
     else engine.kick();
   });
   audio.addEventListener('error', (event) => {
-    if (event.detail?.restore && ctx.onSourceError) { void ctx.onSourceError(audio.error); return; }
+    if (event.detail?.restore && ctx.onSourceError) { void ctx.onSourceError(audio.error, event.detail); return; }
     if (!audio.src) return;
     toast(errorMessage(audio.error, '媒体加载失败，请检查文件格式或重新导入'));
   });

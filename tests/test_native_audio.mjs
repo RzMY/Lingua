@@ -349,8 +349,11 @@ test('navigation during upload cancels remaining chunks and a late command canno
   h.bridge.command = () => new Promise((_, reject) => { releasePlay = reject; });
   const playing = h.audio.play(); await flush();
   const cancelled = assert.rejects(playing, (error) => error.name === 'AbortError');
+  h.audio.currentTime = 45; // queued behind the obsolete play request
   await h.attach(); releasePlay(Error('old native failure')); await cancelled;
+  await flush();
   assert.equal(h.audio.error, null); assert.equal(h.audio.readyState, 4);
+  assert.equal(h.audio.currentTime, 0);
 });
 
 test('paused bfcache restoration preserves position, rate and loop without resuming audio', async (t) => {
@@ -422,6 +425,46 @@ test('native playback errors reach the user instead of being hidden by a synthet
   await controls.play();
   assert.match(h.w.document.getElementById('toast').textContent, /播放失败.*重试/);
   assert.doesNotMatch(h.w.document.getElementById('toast').textContent, /AVAudioSession/);
+});
+
+test('a current AUDIO_STALE rejection stops playback without saving the rejected seek', async (t) => {
+  const h = harness(t);
+  await h.attach();
+  await h.audio.play();
+  h.advance(12000);
+  const errors = [], pauses = [];
+  h.audio.addEventListener('error', () => errors.push(h.audio.error.code));
+  h.audio.addEventListener('pause', () => pauses.push(h.audio.currentTime));
+  h.bridge.command = async () => { throw Object.assign(Error('音频会话已更换'), { code: 'AUDIO_STALE' }); };
+  h.audio.currentTime = 45;
+  h.audio.currentTime = 55;
+  await flush();
+  assert.equal(h.audio.paused, true);
+  assert.equal(h.audio.seeking, false);
+  assert.equal(h.audio.readyState, 0);
+  assert.deepEqual(errors, ['AUDIO_STALE']);
+  assert.deepEqual(pauses, [12]);
+  await assert.rejects(h.audio.play(), { code: 'AUDIO_STALE' });
+});
+
+test('a stale state reply only fails the session that requested the refresh', async (t) => {
+  const h = harness(t);
+  await h.attach();
+  let rejectState;
+  h.bridge.state = () => new Promise((_, reject) => { rejectState = reject; });
+  const stale = Object.assign(Error('音频会话已更换'), { code: 'AUDIO_STALE' });
+  const old = h.audio.refresh();
+  await h.attach();
+  await h.audio.play();
+  rejectState(stale);
+  await old;
+  assert.equal(h.audio.error, null);
+  assert.equal(h.audio.paused, false);
+  const current = h.audio.refresh();
+  rejectState(stale);
+  await current;
+  assert.equal(h.audio.error, stale);
+  assert.equal(h.audio.paused, true);
 });
 
 test('a reset during queued seeks stops the clock and video until a new session opens', async (t) => {
@@ -1212,10 +1255,17 @@ test('a cache hit reads no bytes, then a history restore rechecks the source and
   assert.deepEqual(h.calls.filter(([name]) => name === 'begin').map(([, v]) => v.cacheKey), ['old', 'new']);
 });
 
-for (const [hit, badOriginal] of [[true, false], [true, true], [false, true]]) {
-  test(`history rebuilds only an undecodable cache hit once (hit=${hit}, badOriginal=${badOriginal})`, async (t) => {
+for (const [hit, badOriginal, staleRead = 0] of [
+  [true, false], [true, true], [false, true],
+  [true, false, 1], [true, false, 2], // snapshot expires before or after the bad cache hit
+]) {
+  test(`history rebuilds only an undecodable cache hit once (hit=${hit}, badOriginal=${badOriginal}, staleRead=${staleRead})`, async (t) => {
     const source = { cacheKey: 'unchanged', size: 3, async *chunks() { yield new Uint8Array([1, 2, 3]); } };
-    const h = harness(t, {}, { video: true, reloadSource: async () => source });
+    let reads = 0;
+    const h = harness(t, {}, { video: true, reloadSource: async () => {
+      if (++reads === staleRead) throw new DOMException('stale', 'NotReadableError');
+      return source;
+    } });
     h.w.LinguaNative = { platform: 'ios', convertFileSrc: path => 'capacitor://localhost' + path };
     const { begin, prepare } = h.bridge;
     h.bridge.begin = async options => { await begin(options); return { hit: true }; };
@@ -1237,6 +1287,7 @@ for (const [hit, badOriginal] of [[true, false], [true, true], [false, true]]) {
     };
     h.w.dispatchEvent(new h.w.PageTransitionEvent('pageshow', { persisted: true }));
     for (let n = 0; n < 60; n++) await flush();
+    assert.equal(reads, staleRead ? 3 : sessions.length);
     assert.equal(sessions.length, hit ? 2 : 1);
     assert.equal(new Set(sessions).size, sessions.length);
     assert.deepEqual([...Buffer.concat(h.chunks)], [1, 2, 3]);

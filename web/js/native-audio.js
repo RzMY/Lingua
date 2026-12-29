@@ -1,12 +1,11 @@
 /** HTMLMediaElement-shaped clock/control adapter for the iOS AVPlayer bridge. */
 import { clamp, randomId } from './util.js';
 import { errorMessage } from './errors.js';
-import { retryMediaRead } from './media.js';
+import { AudioChangedError, retryMediaRead } from './media.js';
 
 const CHUNK = 384 * 1024;
-const playbackFailed = (value) => value?.code === 'AUDIO_RESET' || value?.code === 'AUDIO_DECODE';
-// Match the bridge's stale-session signal without conflating it with an aborted storage request.
-const audioChanged = () => Object.assign(new Error('Audio changed'), { name: 'AbortError', code: 'AUDIO_STALE' });
+const playbackFailed = (value) => value?.code === 'AUDIO_RESET' || value?.code === 'AUDIO_DECODE'
+  || value?.code === 'AUDIO_STALE';
 const base64 = (blob, signal) => new Promise((resolve, reject) => {
   signal.throwIfAborted();
   if (!blob.size) { reject(new DOMException('Empty media slice', 'NotReadableError')); return; }
@@ -75,9 +74,11 @@ export class NativeAudio extends EventTarget {
       if (saved.blob) await restore();
       else await retryMediaRead(restore);
       if (generation !== this._generation) return;
-      this._detached = null;
       this.playbackRate = saved.rate;
+      // Keep the saved clock through a reset or another pagehide until the
+      // replacement player has actually finished its restore seek.
       if (saved.position !== null) this.currentTime = saved.position;
+      else this._detached = null;
       this.setLoop(saved.loop);
     } catch (error) {
       if (generation === this._generation) this._fail(error, { restore: true });
@@ -95,6 +96,8 @@ export class NativeAudio extends EventTarget {
   }
   set currentTime(value) {
     if (!this.readyState || !Number.isFinite(value)) return;
+    // A retired session rejects seeks without a snapshot of its final clock.
+    this._seekOrigin ??= this.currentTime;
     this._position = clamp(value, 0, Number.isFinite(this.duration) ? this.duration : Infinity);
     this._anchor = performance.now(); this.seeking = true; this.ended = false;
     this._emit('seeking');
@@ -109,8 +112,9 @@ export class NativeAudio extends EventTarget {
   }
   _emit(type) { this.dispatchEvent(new Event(type)); }
   _fail(error, { restore = false } = {}) {
-    if (error?.code === 'AUDIO_STALE' || (this.src && playbackFailed(this.error))) return;
+    if (error instanceof AudioChangedError || (this.src && playbackFailed(this.error))) return;
     if (playbackFailed(error)) {
+      if (error.code === 'AUDIO_STALE') this._position = this._seekOrigin ?? this.currentTime;
       this.readyState = 0; this.seeking = false; this._waiting = false;
     }
     this.error = error; this.paused = true; this._emit('pause');
@@ -124,11 +128,15 @@ export class NativeAudio extends EventTarget {
     const before = { paused: this.paused, ended: this.ended, seeking: this.seeking, waiting: this._waiting, rate: this._rate };
     this._position = state.position; this.duration = state.duration; this._rate = state.rate;
     this._anchor = performance.now(); this.paused = state.paused; this.ended = state.ended;
-    this.seeking = state.seeking; this._waiting = state.waiting; this.readyState = state.ready ? 4 : 0;
+    this.seeking = !!state.seeking; this._waiting = state.waiting; this.readyState = state.ready ? 4 : 0;
     if (state.event === 'error') {
       const error = Error(errorMessage({ code: state.code }, '原生音频解码失败'));
       if (state.code) error.code = state.code;
       this._fail(error); return;
+    }
+    if (before.seeking && !this.seeking) {
+      this._seekOrigin = null;
+      this._detached = null;
     }
     if (before.rate !== this._rate) this._emit('ratechange');
     if (before.paused !== this.paused) this._emit(this.paused ? 'pause' : 'play');
@@ -142,12 +150,12 @@ export class NativeAudio extends EventTarget {
     if (!this.src || !this.readyState) return Promise.reject(this.error || Error('音频尚未准备好'));
     const session = this.src, revision = ++this._revision;
     const task = this._queue.catch(() => {}).then(async () => {
-      if (session !== this.src) throw audioChanged();
+      if (session !== this.src) throw new AudioChangedError();
       if (playbackFailed(this.error)) throw this.error;
       let state;
       try { state = await this.bridge.command({ session, revision, action, ...fields }); }
       catch (error) {
-        if (session !== this.src) throw audioChanged();
+        if (session !== this.src) throw new AudioChangedError();
         if (playbackFailed(error)) {
           // A rejected command can reach WebKit before the failure event.
           this._accept(error.data?.state);
@@ -169,15 +177,15 @@ export class NativeAudio extends EventTarget {
     const controller = this._sourceAbort = new AbortController();
     const old = this.src; this.src = ''; this.readyState = 0;
     if (old) await this.bridge.release({ session: old });
-    if (generation !== this._generation) throw audioChanged();
+    if (generation !== this._generation) throw new AudioChangedError();
     const shared = !!blob?.cacheKey && typeof blob.chunks === 'function';
     this._blob = shared ? null : blob;
     this.src = randomId(); this._revision = 0; this._serial = 0;
     this._queue = Promise.resolve(); this.readyState = 0; this.paused = true; this.ended = false; this.error = null;
-    this._position = 0; this._rate = 1; this._waiting = false; this.seeking = false;
+    this._position = 0; this._rate = 1; this._waiting = false; this.seeking = false; this._seekOrigin = null;
     this.duration = NaN; this._loop = { start: null, end: null, all: false };
     const session = this.src;
-    const current = () => { if (generation !== this._generation) throw audioChanged(); };
+    const current = () => { if (generation !== this._generation) throw new AudioChangedError(); };
     let cacheHit = false;
     this._emit('loadstart');
     try {
@@ -288,7 +296,11 @@ export class NativeAudio extends EventTarget {
   }
   async refresh() {
     if (!this.src || !this.readyState) return;
-    try { this._accept(await this.bridge.state({ session: this.src })); } catch { /* Page may already be leaving. */ }
+    const session = this.src;
+    try { this._accept(await this.bridge.state({ session })); }
+    catch (error) {
+      if (session === this.src && playbackFailed(error)) this._fail(error);
+    }
   }
   async release() {
     this._position = this.currentTime; ++this._generation;

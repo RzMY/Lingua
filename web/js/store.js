@@ -212,6 +212,8 @@ function connect() {
     return db;
   }).catch((error) => {
     if (conn === attempt) conn = null;
+    // An aborted first open is transient. Later operations must reopen the same library.
+    if (error?.name === 'AbortError') canDegrade = false;
     if (canDegrade && startedAt === epoch && error?.name !== 'StoreBusyError') degraded = true;
     throw error;
   });
