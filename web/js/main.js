@@ -380,6 +380,7 @@ async function attachAudio() {
     const interrupted = new Promise(resolve => { leave = () => { controller.abort(); resolve(); }; });
     window.addEventListener('pagehide', leave, { once: true });
     try { await Promise.race([attachSource(controller.signal), interrupted]); }
+    catch (error) { if (!controller.signal.aborted) throw error; }
     finally { window.removeEventListener('pagehide', leave); }
     if (!controller.signal.aborted) return;
   }
@@ -1247,7 +1248,7 @@ async function boot() {
 }
 
 async function showPlaybackError(error) {
-  if (!pageActive || error?.name === 'AbortError' || error?.code === 'AUDIO_STALE') return;
+  if (!pageActive || error?.code === 'AUDIO_STALE') return;
   if (error?.code === 'MEDIA_MISSING') {
     markMediaMissing();
     return;
@@ -1262,7 +1263,7 @@ async function showPlaybackError(error) {
     dom.viewport.hidden = true;
   }
   dom.btnPlay.disabled = true;
-  showState('播放器加载失败', errorMessage(failure, '请稍后重试'));
+  showState('播放器加载失败', failure?.name === 'AbortError' ? '本地数据读取中断' : errorMessage(failure, '请稍后重试'));
   const disconnected = failure?.code === 'STORE_CONNECTION_LOST';
   const retry = button(disconnected ? '重新加载播放页' : '重试', {
     main: true, glyph: 'i-refresh', onPick: () => {

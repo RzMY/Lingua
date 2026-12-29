@@ -5,6 +5,8 @@ import { retryMediaRead } from './media.js';
 
 const CHUNK = 384 * 1024;
 const playbackFailed = (value) => value?.code === 'AUDIO_RESET' || value?.code === 'AUDIO_DECODE';
+// Match the bridge's stale-session signal without conflating it with an aborted storage request.
+const audioChanged = () => Object.assign(new Error('Audio changed'), { name: 'AbortError', code: 'AUDIO_STALE' });
 const base64 = (blob, signal) => new Promise((resolve, reject) => {
   signal.throwIfAborted();
   if (!blob.size) { reject(new DOMException('Empty media slice', 'NotReadableError')); return; }
@@ -32,7 +34,7 @@ export class NativeAudio extends EventTarget {
     this.paused = true; this.ended = false; this.seeking = false;
     this._position = 0; this._rate = 1; this._waiting = false; this._anchor = performance.now();
     this._revision = 0; this._serial = 0; this._generation = 0; this._queue = Promise.resolve();
-    this._blob = null; this._record = null; this._detached = null; this._loop = { start: null, end: null, all: false };
+    this._blob = null; this._preparedRecord = null; this._detached = null; this._loop = { start: null, end: null, all: false };
     this._sourceAbort = null;
     this._appActive = true;
     window.addEventListener('native-app-state', ({ detail }) => {
@@ -42,8 +44,8 @@ export class NativeAudio extends EventTarget {
     document.addEventListener('visibilitychange', () => this._visibilityChanged());
     window.addEventListener('pagehide', (event) => {
       // Library-backed sessions can reopen the file instead of pinning it across history entries.
-      if (this._record && this.readyState && event.persisted !== false && !this._detached) {
-        this._detached = { record: this._record, blob: reloadSource ? null : this._blob,
+      if (this._preparedRecord && event.persisted !== false && !this._detached) {
+        this._detached = { record: this._preparedRecord, blob: reloadSource ? null : this._blob,
           // A prepared session can still be waiting for the initial subtitle/favorite lookup.
           position: positionReady() ? this.currentTime : null, rate: this._rate, loop: this._loop };
       }
@@ -78,7 +80,7 @@ export class NativeAudio extends EventTarget {
       if (saved.position !== null) this.currentTime = saved.position;
       this.setLoop(saved.loop);
     } catch (error) {
-      if (generation === this._generation) this._fail(error);
+      if (generation === this._generation) this._fail(error, { restore: true });
     }
   }
   get sourceBlob() { return this._blob; }
@@ -92,7 +94,7 @@ export class NativeAudio extends EventTarget {
     return clamp(position + advance, 0, Number.isFinite(this.duration) ? this.duration : Infinity);
   }
   set currentTime(value) {
-    if (!Number.isFinite(value) || playbackFailed(this.error)) return;
+    if (!this.readyState || !Number.isFinite(value)) return;
     this._position = clamp(value, 0, Number.isFinite(this.duration) ? this.duration : Infinity);
     this._anchor = performance.now(); this.seeking = true; this.ended = false;
     this._emit('seeking');
@@ -106,13 +108,13 @@ export class NativeAudio extends EventTarget {
     if (this.readyState) void this._command('rate', { rate: value }).catch((error) => this._fail(error));
   }
   _emit(type) { this.dispatchEvent(new Event(type)); }
-  _fail(error) {
-    // A failed attach clears src and stores its rejection before _restore reports it.
-    if (error?.name === 'AbortError' || (this.src && playbackFailed(this.error))) return;
+  _fail(error, { restore = false } = {}) {
+    if (error?.code === 'AUDIO_STALE' || (this.src && playbackFailed(this.error))) return;
     if (playbackFailed(error)) {
       this.readyState = 0; this.seeking = false; this._waiting = false;
     }
-    this.error = error; this.paused = true; this._emit('pause'); this._emit('error');
+    this.error = error; this.paused = true; this._emit('pause');
+    this.dispatchEvent(new CustomEvent('error', { detail: { restore } }));
   }
   _accept(state) {
     if (!state || state.session !== this.src || state.serial <= this._serial || playbackFailed(this.error)) return;
@@ -140,12 +142,12 @@ export class NativeAudio extends EventTarget {
     if (!this.src || !this.readyState) return Promise.reject(this.error || Error('音频尚未准备好'));
     const session = this.src, revision = ++this._revision;
     const task = this._queue.catch(() => {}).then(async () => {
-      if (session !== this.src) throw new DOMException('Audio changed', 'AbortError');
+      if (session !== this.src) throw audioChanged();
       if (playbackFailed(this.error)) throw this.error;
       let state;
       try { state = await this.bridge.command({ session, revision, action, ...fields }); }
       catch (error) {
-        if (session !== this.src) throw new DOMException('Audio changed', 'AbortError');
+        if (session !== this.src) throw audioChanged();
         if (playbackFailed(error)) {
           // A rejected command can reach WebKit before the failure event.
           this._accept(error.data?.state);
@@ -162,23 +164,25 @@ export class NativeAudio extends EventTarget {
   async attach(blob, record = {}, onStage) {
     const generation = ++this._generation;
     this._detached = null;
+    this._preparedRecord = null;
     this._sourceAbort?.abort();
     const controller = this._sourceAbort = new AbortController();
     const old = this.src; this.src = ''; this.readyState = 0;
     if (old) await this.bridge.release({ session: old });
-    if (generation !== this._generation) throw new DOMException('Audio changed', 'AbortError');
+    if (generation !== this._generation) throw audioChanged();
     const shared = !!blob?.cacheKey && typeof blob.chunks === 'function';
-    this._blob = shared ? null : blob; this._record = record;
+    this._blob = shared ? null : blob;
     this.src = randomId(); this._revision = 0; this._serial = 0;
     this._queue = Promise.resolve(); this.readyState = 0; this.paused = true; this.ended = false; this.error = null;
     this._position = 0; this._rate = 1; this._waiting = false; this.seeking = false;
     this.duration = NaN; this._loop = { start: null, end: null, all: false };
     const session = this.src;
-    const current = () => { if (generation !== this._generation) throw new DOMException('Audio changed', 'AbortError'); };
+    const current = () => { if (generation !== this._generation) throw audioChanged(); };
+    let cacheHit = false;
     this._emit('loadstart');
     try {
       if (shared) {
-        await this._stageVideo(blob, record, session, controller.signal, onStage);
+        cacheHit = await this._stageVideo(blob, record, session, controller.signal, onStage);
       } else {
         const source = await this._playbackSource(blob, record, controller.signal); current();
         if (!source.blob.size) throw new DOMException('Empty media snapshot', 'NotReadableError');
@@ -203,6 +207,8 @@ export class NativeAudio extends EventTarget {
       this._accept(state);
       if (playbackFailed(this.error)) throw this.error;
       if (shared) this._setCachedVideo(state.path);
+      // A later service reset clears readyState. Only a completed attach owns a history restore.
+      this._preparedRecord = record;
       this._emit('loadedmetadata'); this._emit('canplay');
     } catch (error) {
       // Replacement and pagehide already released this session. A second
@@ -211,7 +217,11 @@ export class NativeAudio extends EventTarget {
       controller.abort();
       await this.bridge.release({ session }).catch(() => {});
       current();
-      this.src = ''; this.readyState = 0; this.error = error; this._blob = null; this._record = null;
+      if (cacheHit && error?.code === 'AUDIO_DECODE') {
+        // Swift evicted the bad copy. Let the caller reopen the original in a fresh session.
+        error = Object.assign(new Error(error.message, { cause: error }), { code: error.code, cacheHit: true });
+      }
+      this.src = ''; this.readyState = 0; this.error = error; this._blob = null;
       throw error;
     }
   }
@@ -222,7 +232,7 @@ export class NativeAudio extends EventTarget {
     const result = await this.bridge.begin({ session, size, cacheKey, track: record.id,
       extension, title: record.title || 'Lingua' });
     signal.throwIfAborted();
-    if (result?.hit) return;
+    if (result?.hit) return true;
     let offset = 0;
     const write = async (bytes) => {
       const view = ArrayBuffer.isView(bytes)
@@ -251,6 +261,7 @@ export class NativeAudio extends EventTarget {
     if (offset !== size) throw Error('视频分块不完整，请检查原文件');
     signal.throwIfAborted();
     await source.verify?.();
+    return false;
   }
   async _playbackSource(blob, record) {
     return { blob, extension: (record.audio?.name || 'audio.m4a').split('.').pop() };
@@ -281,7 +292,7 @@ export class NativeAudio extends EventTarget {
   }
   async release() {
     this._position = this.currentTime; ++this._generation;
-    this._blob = null; this._record = null;
+    this._blob = null; this._preparedRecord = null;
     this._sourceAbort?.abort(); this._sourceAbort = null;
     const session = this.src; this.src = ''; this.readyState = 0; this.paused = true;
     if (session) await this.bridge.release({ session }).catch(() => {});

@@ -130,10 +130,12 @@ const base = process.argv[3];
       const lib = await import('/js/library.js'), store = await import('/js/store.js');
       const part = new Blob([new Uint8Array(1024 * 1024)]);
       const input = new File([...Array(10).fill(part), 'last'], 'legacy.mp3', { type: 'audio/mpeg' });
-      Object.defineProperty(navigator.storage, 'getDirectory', { configurable: true, value: undefined });
+      // Retain the patched wrapper across awaits. WebKit can otherwise recreate it mid-import.
+      const storage = navigator.storage;
+      Object.defineProperty(storage, 'getDirectory', { configurable: true, value: undefined });
       let record;
       try { record = await lib.createTrack(input); }
-      finally { delete navigator.storage.getDirectory; }
+      finally { delete storage.getDirectory; }
       const { id } = record;
       const before = (await store.stats()).audioChunks;
       mediaIO.chunks = 0; // Exclude the commit sentinel reads during the fallback import.

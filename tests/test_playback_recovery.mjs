@@ -17,7 +17,7 @@ const settle = async () => { for (let i = 0; i < 60; i++) await new Promise((r) 
 // Run the real player, storage, FileReader and native adapter. Only the OS bridge
 // and the backing IDB service are simulated. IDB returns cross-window buffers.
 async function player(t, {
-  readError, missing, disconnected, fresh, native = true, loseAppend, holdData, video, favoriteAt,
+  readError, missing, disconnected, fresh, native = true, loseAppend, holdData, video, favoriteAt, abortAudio,
 } = {}) {
   const { window: w } = new JSDOM(html, { url: 'https://localhost/player.html?track=lesson&debug',
     runScripts: 'outside-only', pretendToBeVisual: true });
@@ -54,8 +54,11 @@ async function player(t, {
   if (fresh) Object.defineProperty(w.HTMLIFrameElement.prototype, 'contentWindow', {
     get: () => ({ indexedDB: fresh(db) }),
   });
-  db.holdRequest = (tx) => {
+  db.holdRequest = (tx, request) => {
     if (tx.names.includes('audioChunks')) calls.push('source');
+    if (tx.names.includes('audio') && abortAudio?.()) {
+      request.error = new w.DOMException('The operation was aborted.', 'AbortError');
+    }
     return holdData && tx.names.includes('data');
   };
   const original = w.FileReader.prototype.readAsDataURL;
@@ -161,7 +164,75 @@ test('history restoration retries the native transfer without losing the saved c
   assert.doesNotMatch(h.messages.join(''), /失败|重试|选择|补充|断开/);
 });
 
+test('history after a media services reset reopens the last prepared session at the confirmed position', async (t) => {
+  const h = await player(t, { video: true });
+  const session = h.media.src;
+  h.media.playbackRate = 1.5;
+  h.w.LT.engine.setRepeat(2);
+  await settle();
+  h.w.dispatchEvent(new h.w.CustomEvent('native-audio-state', { detail: {
+    session, event: 'error', code: 'AUDIO_RESET', position: 18, duration: 60,
+    ready: false, paused: true, revision: 95, serial: 105, rate: 1.5,
+  } }));
+  await settle();
+  assert.equal(h.media.error.code, 'AUDIO_RESET');
+  h.visit('pagehide');
+  h.visit('pageshow');
+  await settle();
+  assert.ok(h.media.src && h.media.src !== session);
+  assert.equal(h.media.error, null);
+  assert.equal(h.find('#btnPlay').disabled, false);
+  assert.equal(h.media.currentTime, 18);
+  assert.equal(h.media.playbackRate, 1.5);
+  assert.equal(h.media._loop.all, true);
+  assert.equal(h.media.paused, true);
+  assert.equal(h.db.data.get('tracks').get('lesson').v.position, 18);
+  assert.deepEqual(h.failures, []);
+});
+
 for (const native of [false, true]) {
+  for (const restore of [false, true]) {
+    test(`a current storage abort offers retry (native=${native}, restore=${restore})`, async (t) => {
+      let abort = !restore;
+      const h = await player(t, { native, abortAudio: () => abort });
+      if (restore) {
+        if (!native) h.media.dispatchEvent(new h.w.Event('loadedmetadata'));
+        h.visit('pagehide');
+        abort = true;
+        h.visit('pageshow');
+        await settle();
+      }
+      assert.match(h.box.textContent, /本地数据读取中断/);
+      assert.equal(h.find('#btnFiles').hidden, true);
+      assert.equal(h.failures.length, 1);
+      assert.equal(h.failures[0][1].name, 'AbortError');
+      assert.equal(h.db.data.get('tracks').get('lesson').v.position, 8.9);
+      const retry = h.box.querySelector('button');
+      assert.equal(retry.textContent, '重试');
+      retry.click();
+      assert.equal(h.calls.at(-1), 'reload');
+    });
+  }
+
+  test(`dismissing file repair and tapping the transcript keeps it readable (native=${native})`, async (t) => {
+    const h = await player(t, { missing: true, native });
+    const later = [...h.w.document.querySelectorAll('.sheet button')].find(b => b.textContent.includes('稍后补充'));
+    later.click();
+    await settle();
+    const seek = t.mock.method(h.w.LT.engine, 'seek');
+    h.find('.s').click();
+    h.find('.w').click();
+    await settle();
+    assert.equal(h.find('#viewport').hidden, false, h.box.textContent);
+    assert.equal(h.find('#btnFiles').hidden, false);
+    assert.equal(h.find('#btnPlay').disabled, true);
+    assert.ok(!h.media.error);
+    assert.equal(seek.mock.callCount(), 0);
+    assert.deepEqual(h.seeks, []);
+    assert.deepEqual(h.failures, []);
+    assert.equal(h.db.data.get('tracks').get('lesson').v.position, 8.9);
+  });
+
   test(`an original removed while cached offers repair and never stages a zero clock (native=${native})`, async (t) => {
     const h = await player(t, { native });
     // jsdom does not decode the web source. Let its initial seek run before simulating playback.

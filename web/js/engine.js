@@ -319,7 +319,7 @@ export class Engine {
   /** 点击句子/单词: 定位并把该句设为循环/跟读的锚点. */
   seekSentence(i, t) {
     const tr = this.track;
-    if (i < 0 || i >= tr.S) return;
+    if (!this.audio.src || i < 0 || i >= tr.S) return;
     this.seek(t != null ? t : tr.sStart[i]);
     if (this.repeat === 1) this.loopS = i;
     if (this.repeat === 1) this._syncNativeLoop();

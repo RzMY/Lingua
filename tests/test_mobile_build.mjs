@@ -110,6 +110,7 @@ test('mobile release contains complete application assets and produces identical
   assert.equal(meta.nativeRevision, NATIVE_REVISION);
   assert.notEqual(meta.nativeRevision, 3, 'legacy protocol-3 updaters must request a new APK/IPA');
   assert.deepEqual(meta.minimumNativeBuilds, await readNativeBuilds());
+  assert.ok(meta.minimumNativeBuilds.ios >= 18, 'build 17 lacks the shared cache and library recovery bridge');
   const zip = await read('web/mobile/' + meta.bundle);
   assert.equal(createHash('sha256').update(zip).digest('hex'), meta.checksum);
   assert.equal(zip.length, meta.size);

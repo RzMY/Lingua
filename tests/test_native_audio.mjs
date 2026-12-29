@@ -1212,6 +1212,40 @@ test('a cache hit reads no bytes, then a history restore rechecks the source and
   assert.deepEqual(h.calls.filter(([name]) => name === 'begin').map(([, v]) => v.cacheKey), ['old', 'new']);
 });
 
+for (const [hit, badOriginal] of [[true, false], [true, true], [false, true]]) {
+  test(`history rebuilds only an undecodable cache hit once (hit=${hit}, badOriginal=${badOriginal})`, async (t) => {
+    const source = { cacheKey: 'unchanged', size: 3, async *chunks() { yield new Uint8Array([1, 2, 3]); } };
+    const h = harness(t, {}, { video: true, reloadSource: async () => source });
+    h.w.LinguaNative = { platform: 'ios', convertFileSrc: path => 'capacitor://localhost' + path };
+    const { begin, prepare } = h.bridge;
+    h.bridge.begin = async options => { await begin(options); return { hit: true }; };
+    await h.audio.attach(source, { id: 'lesson', audio: { name: 'lesson.mp4' } });
+    h.audio.currentTime = 22;
+    await flush();
+    h.w.dispatchEvent(new h.w.PageTransitionEvent('pagehide', { persisted: true }));
+    const sessions = [], errors = [];
+    h.audio.addEventListener('error', () => errors.push(h.audio.error.code));
+    h.bridge.begin = async options => {
+      sessions.push(options.session);
+      await begin(options);
+      // Swift evicts a corrupt copy before rejecting prepare.
+      return { hit: hit && sessions.length === 1 };
+    };
+    h.bridge.prepare = async options => {
+      if (sessions.length === 1 || badOriginal) throw Object.assign(Error('decode'), { code: 'AUDIO_DECODE' });
+      return prepare(options);
+    };
+    h.w.dispatchEvent(new h.w.PageTransitionEvent('pageshow', { persisted: true }));
+    for (let n = 0; n < 60; n++) await flush();
+    assert.equal(sessions.length, hit ? 2 : 1);
+    assert.equal(new Set(sessions).size, sessions.length);
+    assert.deepEqual([...Buffer.concat(h.chunks)], [1, 2, 3]);
+    assert.deepEqual(errors, badOriginal ? ['AUDIO_DECODE'] : []);
+    assert.equal(h.audio.currentTime, 22);
+    assert.equal(h.audio.readyState, badOriginal ? 0 : 4);
+  });
+}
+
 test('a failed cache upload releases the session without publishing a partial source or reading ahead unboundedly', async (t) => {
   const h = harness(t, { async append() { throw new Error('disk full'); } }, { video: true });
   let reads = 0;
@@ -1238,7 +1272,7 @@ test('cancelled cache writes cannot publish or report progress to a replacement 
   await h.attach();
   const session = h.audio.src;
   unblock();
-  await assert.rejects(loading, { name: 'AbortError' });
+  await assert.rejects(loading, { name: 'AbortError', code: 'AUDIO_STALE' });
   assert.equal(h.audio.src, session);
   assert.equal(h.audio.readyState, 4);
   assert.equal(progress, 0);

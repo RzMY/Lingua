@@ -132,9 +132,9 @@ export function setupPlayer(ctx) {
     if (engine.repeat === 2) { engine.seek(0); media.play(); }
     else engine.kick();
   });
-  audio.addEventListener('error', () => {
-    if (!audio.src && !audio.nativeAudio) return;
-    if (!audio.src && ctx.onSourceError) { void ctx.onSourceError(audio.error); return; }
+  audio.addEventListener('error', (event) => {
+    if (event.detail?.restore && ctx.onSourceError) { void ctx.onSourceError(audio.error); return; }
+    if (!audio.src) return;
     toast(errorMessage(audio.error, '媒体加载失败，请检查文件格式或重新导入'));
   });
 
