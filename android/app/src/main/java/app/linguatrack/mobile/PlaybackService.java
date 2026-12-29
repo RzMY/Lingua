@@ -35,6 +35,8 @@ public class PlaybackService extends Service {
     private boolean muted;
     private String session = "", title = "Lingua";
     private long revision, serial;
+    private double confirmedPosition, mediaDuration;
+    private JSObject terminalState;
     private File source;
     private Consumer<JSObject> sink;
     private Consumer<String> preparation;
@@ -90,11 +92,20 @@ public class PlaybackService extends Service {
         return START_NOT_STICKY;
     }
     boolean matches(String id) { return !session.isEmpty() && session.equals(id); }
+    JSObject terminalState(String id) {
+        return terminalState != null && terminalState.getString("session").equals(id) ? terminalState : null;
+    }
     String session() { return session; }
     boolean isReady() { return ready; }
     boolean isPlaying() { return playing; }
-    double position() { return ready ? player.getCurrentPosition() / 1000.0 : 0; }
-    double duration() { return ready ? Math.max(0, player.getDuration()) / 1000.0 : 0; }
+    double position() {
+        if (!ready) return 0;
+        double value = player.getCurrentPosition() / 1000.0;
+        // MediaPlayer can already report the target before onSeekComplete.
+        if (!seeking && value >= 0) confirmedPosition = value;
+        return value;
+    }
+    double duration() { return ready ? mediaDuration : 0; }
     float rate() { return rate; }
     int videoWidth() { return ready ? player.getVideoWidth() : 0; }
     int videoHeight() { return ready ? player.getVideoHeight() : 0; }
@@ -104,6 +115,7 @@ public class PlaybackService extends Service {
 
     void prepare(String id, String name, File file, Consumer<String> result) {
         release(); session = id; title = name; source = file; preparation = result;
+        terminalState = null; confirmedPosition = mediaDuration = 0;
         revision = serial = 0; rate = 1; volume = 1; muted = false;
         player = new MediaPlayer();
         MediaPlayer expected = player;
@@ -120,6 +132,7 @@ public class PlaybackService extends Service {
                     fallbackSurface = new Surface(fallbackTexture);
                     mp.setSurface(fallbackSurface);
                 }
+                mediaDuration = Math.max(0, mp.getDuration()) / 1000.0;
                 ready = true; handler.removeCallbacks(prepareTimeout);
                 Consumer<String> callback = preparation; preparation = null;
                 if (callback != null) callback.accept(null);
@@ -134,7 +147,13 @@ public class PlaybackService extends Service {
                 if (repeatAll || loopStart >= 0) { seek(loopStart >= 0 ? loopStart : 0); player.start(); }
                 else { playing = false; ended = true; publish("ended"); }
             });
-            player.setOnErrorListener((mp, what, extra) -> { if (player == expected) fail("原生媒体解码失败 (" + what + ")"); return true; });
+            player.setOnErrorListener((mp, what, extra) -> {
+                if (player == expected) {
+                    if (what == MediaPlayer.MEDIA_ERROR_SERVER_DIED) fail("系统音频服务已重置", "AUDIO_RESET");
+                    else fail("原生媒体解码失败 (" + what + ")", "AUDIO_DECODE");
+                }
+                return true;
+            });
             player.setOnInfoListener((mp, what, extra) -> {
                 if (player != expected) return false;
                 if (what == MediaPlayer.MEDIA_INFO_BUFFERING_START || what == MediaPlayer.MEDIA_INFO_BUFFERING_END) {
@@ -145,11 +164,11 @@ public class PlaybackService extends Service {
             handler.postDelayed(prepareTimeout, 15000); player.prepareAsync();
         } catch (Exception error) { fail("无法准备媒体：" + error.getMessage()); }
     }
-    private void fail(String message) {
+    private void fail(String message) { fail(message, "AUDIO_DECODE"); }
+    private void fail(String message, String code) {
         Consumer<String> callback = preparation; preparation = null;
         if (callback != null) callback.accept(message);
-        if (ready) { playing = false; publish("error"); }
-        release();
+        release(code);
     }
     private void startPlaybackService() {
         // Called from a visible page, a media notification or a visible application overlay.
@@ -177,12 +196,16 @@ public class PlaybackService extends Service {
         if (!ready) return;
         if (player.isPlaying()) player.pause();
         playing = false;
+        abandonFocus();
+        publish("pause"); schedule();
+    }
+    private void abandonFocus() {
+        resumeOnFocus = false;
         if (focusHeld) {
             if (Build.VERSION.SDK_INT >= 26) audioManager.abandonAudioFocusRequest(focusRequest);
             else audioManager.abandonAudioFocus(focusChange);
             focusHeld = false;
         }
-        publish("pause"); schedule();
     }
     void seek(double time) {
         if (!ready || !Double.isFinite(time)) return;
@@ -229,7 +252,7 @@ public class PlaybackService extends Service {
     JSObject snapshot(String event) {
         JSObject state = new JSObject();
         state.put("session", session); state.put("revision", revision); state.put("serial", ++serial);
-        state.put("position", position()); state.put("duration", duration()); state.put("rate", rate);
+        state.put("position", ready ? position() : confirmedPosition); state.put("duration", mediaDuration); state.put("rate", rate);
         state.put("paused", !playing); state.put("ended", ended); state.put("seeking", seeking);
         state.put("waiting", waiting); state.put("ready", ready); state.put("event", event);
         return state;
@@ -274,13 +297,23 @@ public class PlaybackService extends Service {
             .setStyle(new Notification.MediaStyle().setMediaSession(mediaSession.getSessionToken()).setShowActionsInCompactView(0, 1, 2))
             .setOngoing(playing).setDeleteIntent(actionIntent("stop")).build();
     }
-    void release() {
+    void release() { release(null); }
+    private void release(String failureCode) {
         if (releasing) return;
         releasing = true;
         handler.removeCallbacks(pulse); handler.removeCallbacks(prepareTimeout);
         Consumer<String> callback = preparation; preparation = null;
         if (callback != null) callback.accept("媒体准备已取消");
-        if (ready) pause();
+        if (ready) {
+            // A failed decoder must not be queried again, even to pause it.
+            if (failureCode == null) pause();
+            else abandonFocus();
+            ready = playing = seeking = waiting = false;
+            // Keep one final clock for a command racing stop or a missed background event.
+            terminalState = snapshot("error");
+            terminalState.put("code", failureCode == null ? "AUDIO_STALE" : failureCode);
+            if (failureCode != null && sink != null) sink.accept(terminalState);
+        }
         ready = playing = ended = seeking = waiting = false; repeatAll = false; loopStart = loopEnd = -1;
         if (player != null) { player.release(); player = null; }
         if (fallbackSurface != null) { fallbackSurface.release(); fallbackSurface = null; }

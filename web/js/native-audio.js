@@ -1,4 +1,4 @@
-/** HTMLMediaElement-shaped clock/control adapter for the iOS AVPlayer bridge. */
+/** HTMLMediaElement-shaped clock/control adapter for the native playback bridges. */
 import { clamp, randomId } from './util.js';
 import { errorMessage } from './errors.js';
 import { AudioChangedError, retryMediaRead } from './media.js';
@@ -46,7 +46,7 @@ export class NativeAudio extends EventTarget {
       if (this._preparedRecord && event.persisted !== false && !this._detached) {
         this._detached = { record: this._preparedRecord, blob: reloadSource ? null : this._blob,
           // A prepared session can still be waiting for the initial subtitle/favorite lookup.
-          position: positionReady() ? this.currentTime : null, rate: this._rate, loop: this._loop };
+          position: positionReady() ? this.progressTime : null, rate: this._rate, loop: this._loop };
       }
       void this.release();
     });
@@ -86,6 +86,9 @@ export class NativeAudio extends EventTarget {
   }
   get sourceBlob() { return this._blob; }
   get nativeSession() { return this.src; }
+  // currentTime previews a seek immediately. Only a completed seek can replace
+  // the previous clock in storage or a history entry.
+  get progressTime() { return this._detached?.position ?? this._seekOrigin ?? this.currentTime; }
   _visibilityChanged() { if (!document.hidden && this._appActive) void this.refresh(); }
   get currentTime() {
     // A cached restore may be interrupted before the replacement session has
@@ -96,7 +99,6 @@ export class NativeAudio extends EventTarget {
   }
   set currentTime(value) {
     if (!this.readyState || !Number.isFinite(value)) return;
-    // A retired session rejects seeks without a snapshot of its final clock.
     this._seekOrigin ??= this.currentTime;
     this._position = clamp(value, 0, Number.isFinite(this.duration) ? this.duration : Infinity);
     this._anchor = performance.now(); this.seeking = true; this.ended = false;
@@ -113,23 +115,41 @@ export class NativeAudio extends EventTarget {
   _emit(type) { this.dispatchEvent(new Event(type)); }
   _fail(error, { restore = false } = {}) {
     if (error instanceof AudioChangedError || (this.src && playbackFailed(this.error))) return;
-    if (playbackFailed(error)) {
-      if (error.code === 'AUDIO_STALE') this._position = this._seekOrigin ?? this.currentTime;
-      this.readyState = 0; this.seeking = false; this._waiting = false;
+    if (playbackFailed(error) || this._seekOrigin != null) {
+      this._position = this.progressTime; this._seekOrigin = null;
+      this.seeking = false; this._waiting = false;
+      if (playbackFailed(error)) this.readyState = 0;
     }
     this.error = error; this.paused = true; this._emit('pause');
     this.dispatchEvent(new CustomEvent('error', { detail: { restore } }));
   }
+  _bridgeError(error) {
+    // Older Android shells used this same untyped rejection for state and
+    // command after stop. Neither call runs until prepare has succeeded.
+    if (window.LinguaNative?.platform === 'android' && this.readyState && !error?.code
+        && error?.message === '媒体尚未准备好') {
+      error = Object.assign(Error(error.message, { cause: error }), { code: 'AUDIO_STALE' });
+    }
+    if (playbackFailed(error)) {
+      // The rejection may beat the terminal event, or be all we get on resume.
+      this._accept(error.data?.state);
+      this._fail(error);
+    }
+    return error;
+  }
   _accept(state) {
     if (!state || state.session !== this.src || state.serial <= this._serial || playbackFailed(this.error)) return;
-    // A queued command supersedes older progress, but cannot revive a failed iOS session.
+    // A queued command supersedes older progress, but cannot revive a failed session.
     if (state.revision < this._revision && !(state.event === 'error' && playbackFailed(state))) return;
     this._serial = state.serial;
     const before = { paused: this.paused, ended: this.ended, seeking: this.seeking, waiting: this._waiting, rate: this._rate };
+    if (state.seeking && !before.seeking) this._seekOrigin = this.currentTime;
     this._position = state.position; this.duration = state.duration; this._rate = state.rate;
     this._anchor = performance.now(); this.paused = state.paused; this.ended = state.ended;
     this.seeking = !!state.seeking; this._waiting = state.waiting; this.readyState = state.ready ? 4 : 0;
     if (state.event === 'error') {
+      // A terminal snapshot carries the native clock, even if the seek failed.
+      if (playbackFailed(state)) this._seekOrigin = null;
       const error = Error(errorMessage({ code: state.code }, '原生音频解码失败'));
       if (state.code) error.code = state.code;
       this._fail(error); return;
@@ -156,12 +176,7 @@ export class NativeAudio extends EventTarget {
       try { state = await this.bridge.command({ session, revision, action, ...fields }); }
       catch (error) {
         if (session !== this.src) throw new AudioChangedError();
-        if (playbackFailed(error)) {
-          // A rejected command can reach WebKit before the failure event.
-          this._accept(error.data?.state);
-          this._fail(error);
-        }
-        throw error;
+        throw this._bridgeError(error);
       }
       this._accept(state);
       if (session === this.src && playbackFailed(this.error)) throw this.error;
@@ -299,11 +314,11 @@ export class NativeAudio extends EventTarget {
     const session = this.src;
     try { this._accept(await this.bridge.state({ session })); }
     catch (error) {
-      if (session === this.src && playbackFailed(error)) this._fail(error);
+      if (session === this.src) this._bridgeError(error);
     }
   }
   async release() {
-    this._position = this.currentTime; ++this._generation;
+    this._position = this.progressTime; ++this._generation;
     this._blob = null; this._preparedRecord = null;
     this._sourceAbort?.abort(); this._sourceAbort = null;
     const session = this.src; this.src = ''; this.readyState = 0; this.paused = true;

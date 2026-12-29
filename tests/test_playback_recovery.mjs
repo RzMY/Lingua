@@ -17,7 +17,7 @@ const settle = async () => { for (let i = 0; i < 60; i++) await new Promise((r) 
 // Run the real player, storage, FileReader and native adapter. Only the OS bridge
 // and the backing IDB service are simulated. IDB returns cross-window buffers.
 async function player(t, {
-  readError, missing, disconnected, fresh, native = true, loseAppend, holdData, video, favoriteAt, abortAudio,
+  readError, missing, disconnected, fresh, native = true, platform = 'ios', loseAppend, holdData, video, favoriteAt, abortAudio,
 } = {}) {
   const { window: w } = new JSDOM(html, { url: 'https://localhost/player.html?track=lesson&debug',
     runScripts: 'outside-only', pretendToBeVisual: true });
@@ -71,7 +71,7 @@ async function player(t, {
     queueMicrotask(() => this.dispatchEvent(new w.Event('error')));
   };
   let state;
-  if (native) w.LinguaNative = { platform: 'ios', nativeVideoAudio: video, async markReady() {}, audioPlayer: {
+  if (native) w.LinguaNative = { platform, nativeVideoAudio: video, async markReady() {}, audioPlayer: {
     async begin({ session }) {
       calls.push('begin');
       state = { session, serial: 1, position: 0, duration: 60, rate: 1, paused: true, ready: true, revision: 0 };
@@ -162,6 +162,98 @@ test('history restoration retries the native transfer without losing the saved c
   assert.equal(h.calls.filter(c => c === 'begin').length, 3);
   assert.deepEqual(h.failures, []);
   assert.doesNotMatch(h.messages.join(''), /失败|重试|选择|补充|断开/);
+});
+
+for (const legacy of [false, true]) {
+  for (const refresh of [false, true]) {
+    test(`Android stop preserves the native clock through a rejected seek and history (legacy=${legacy}, refresh=${refresh})`, async (t) => {
+      const h = await player(t, { platform: 'android', video: true });
+      const { media, w, db } = h;
+      const position = 10.7;
+      const stopped = { session: media.src, revision: 0, serial: 25, paused: true,
+        seeking: false, position, duration: 60, rate: 1 };
+      // Legacy shells only send pause. New bridges can also recover a missed pause
+      // from the final snapshot, even when a newer command is already queued.
+      if (legacy) w.dispatchEvent(new w.CustomEvent('native-audio-state', { detail: {
+        ...stopped, revision: 20, event: 'pause', ready: true,
+      } }));
+      const bridge = w.LinguaNative.audioPlayer;
+      const reject = async () => {
+        if (legacy) throw Error('媒体尚未准备好');
+        const state = { ...stopped, event: 'error', code: 'AUDIO_STALE', ready: false };
+        throw Object.assign(Error('媒体会话已结束'), { code: state.code, data: { state } });
+      };
+      const command = bridge.command;
+      bridge.command = bridge.state = reject;
+      if (refresh) {
+        await media.refresh();
+        assert.equal(media.readyState, 0);
+      }
+      media.currentTime = 24;
+      await settle();
+      assert.equal(media.error?.code, 'AUDIO_STALE');
+      assert.equal(media.readyState, 0);
+      assert.equal(media.seeking, false);
+      assert.equal(media.currentTime, position);
+      assert.equal(db.data.get('tracks').get('lesson').v.position, position);
+      h.visit('pagehide');
+      assert.equal(JSON.parse(w.localStorage.getItem('linguatrack.positions.v1')).lesson.position, position);
+      bridge.command = command;
+      h.visit('pageshow');
+      await settle();
+      assert.equal(media.currentTime, position);
+      assert.equal(media.error, null);
+    });
+  }
+}
+
+test('a temporary Android readiness error does not retire the session or block a confirmed seek', async (t) => {
+  const h = await player(t, { platform: 'android' });
+  const { media, w, db } = h;
+  w.LinguaNative.audioPlayer.state = async () => {
+    throw Object.assign(Error('媒体尚未准备好'), { code: 'AUDIO_NOT_READY' });
+  };
+  await media.refresh();
+  assert.equal(media.error, null);
+  media.currentTime = 24;
+  await settle();
+  assert.equal(media.seeking, false);
+  h.visit('pagehide');
+  assert.equal(JSON.parse(w.localStorage.getItem('linguatrack.positions.v1')).lesson.position, 24);
+  h.visit('pageshow'); // Persisted pages suspend database transactions until resume.
+  await settle();
+  assert.equal(media.currentTime, 24);
+  assert.equal(db.data.get('tracks').get('lesson').v.position, 24);
+});
+
+test('background and pagehide during queued Android seeks only persist the last confirmed time', async (t) => {
+  const h = await player(t, { platform: 'android' });
+  const { media, w, db } = h;
+  media.currentTime = 11;
+  await settle();
+  const bridge = w.LinguaNative.audioPlayer, command = bridge.command;
+  let rejectSeek;
+  bridge.command = () => new Promise((_, reject) => { rejectSeek = reject; });
+  media.currentTime = 20;
+  media.currentTime = 24;
+  await settle();
+  assert.equal(media.currentTime, 24);
+  Object.defineProperty(w.document, 'hidden', { configurable: true, value: true });
+  w.document.dispatchEvent(new w.Event('visibilitychange'));
+  const staged = () => JSON.parse(w.localStorage.getItem('linguatrack.positions.v1')).lesson.position;
+  assert.equal(staged(), 11);
+  await settle();
+  assert.equal(db.data.get('tracks').get('lesson').v.position, 11);
+  h.visit('pagehide');
+  assert.equal(staged(), 11);
+  bridge.command = command;
+  delete w.document.hidden;
+  h.visit('pageshow');
+  await settle();
+  rejectSeek(Object.assign(Error('expired'), { code: 'AUDIO_STALE' }));
+  await settle();
+  assert.equal(media.currentTime, 11);
+  assert.equal(media.error, null);
 });
 
 test('history after a media services reset reopens the last prepared session at the confirmed position', async (t) => {

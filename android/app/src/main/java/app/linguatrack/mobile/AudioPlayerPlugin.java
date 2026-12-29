@@ -89,11 +89,24 @@ public class AudioPlayerPlugin extends Plugin {
     }
     private boolean matches(PluginCall call) {
         if (!session.isEmpty() && session.equals(call.getString("session"))) return true;
-        call.reject("媒体会话已切换"); return false;
+        call.reject("媒体会话已切换", "AUDIO_STALE"); return false;
     }
     private boolean ready(PluginCall call) {
-        if (playback != null && playback.matches(call.getString("session")) && playback.isReady()) return true;
-        call.reject("媒体尚未准备好"); return false;
+        String id = call.getString("session");
+        if (playback == null) {
+            call.reject("原生播放服务已断开", "AUDIO_RESET"); return false;
+        }
+        if (!playback.matches(id)) {
+            JSObject state = playback.terminalState(id);
+            if (state == null) call.reject("媒体会话已切换", "AUDIO_STALE");
+            else {
+                JSObject data = new JSObject(); data.put("state", state);
+                call.reject("媒体会话已结束", state.getString("code"), data);
+            }
+            return false;
+        }
+        if (playback.isReady()) return true;
+        call.reject("媒体尚未准备好", "AUDIO_NOT_READY"); return false;
     }
     @PluginMethod public void command(PluginCall call) {
         main.post(() -> {

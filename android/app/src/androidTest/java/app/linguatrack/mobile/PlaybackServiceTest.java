@@ -3,9 +3,11 @@ package app.linguatrack.mobile;
 import static org.junit.Assert.*;
 import android.content.*;
 import android.os.IBinder;
+import androidx.test.core.app.ActivityScenario;
 import androidx.test.platform.app.InstrumentationRegistry;
 import androidx.test.ext.junit.runners.AndroidJUnit4;
 import com.getcapacitor.JSObject;
+import com.getcapacitor.PluginCall;
 import java.io.*;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
@@ -16,6 +18,73 @@ import org.junit.runner.RunWith;
 
 @RunWith(AndroidJUnit4.class)
 public class PlaybackServiceTest {
+    private static File mediaFile(Context context) throws IOException {
+        File file = File.createTempFile("test-playback-", ".wav", context.getCacheDir());
+        int samples = 8000 * 20;
+        ByteBuffer bytes = ByteBuffer.allocate(44 + samples * 2).order(ByteOrder.LITTLE_ENDIAN);
+        bytes.put("RIFF".getBytes()).putInt(36 + samples * 2).put("WAVEfmt ".getBytes()).putInt(16)
+            .putShort((short) 1).putShort((short) 1).putInt(8000).putInt(16000).putShort((short) 2).putShort((short) 16)
+            .put("data".getBytes()).putInt(samples * 2);
+        try (FileOutputStream out = new FileOutputStream(file)) { out.write(bytes.array()); }
+        return file;
+    }
+
+    private static class Call extends PluginCall {
+        final CountDownLatch done = new CountDownLatch(1);
+        String code;
+        JSObject state;
+        Call(String method, String session) {
+            super(null, "AudioPlayer", "test", method, new JSObject());
+            getData().put("session", session);
+        }
+        @Override public void resolve(JSObject value) { state = value; done.countDown(); }
+        @Override public void reject(String message, String code, Exception error, JSObject data) {
+            this.code = code; state = data == null ? null : data.getJSObject("state"); done.countDown();
+        }
+        void await() throws InterruptedException { assertTrue(done.await(5, TimeUnit.SECONDS)); }
+    }
+
+    @Test public void stopRejectsStateAndSeekWithTheLastConfirmedClock() throws Exception {
+        var instrumentation = InstrumentationRegistry.getInstrumentation();
+        try (var activity = ActivityScenario.launch(MainActivity.class)) {
+            AudioPlayerPlugin[] plugin = new AudioPlayerPlugin[1];
+            activity.onActivity(a -> plugin[0] = (AudioPlayerPlugin) a.getBridge().getPlugin("AudioPlayer").getInstance());
+            File file = mediaFile(instrumentation.getTargetContext());
+            CountDownLatch prepared = new CountDownLatch(1), sought = new CountDownLatch(1);
+            String session = "stop-test";
+            activity.onActivity(a -> {
+                PlaybackService service = PlaybackService.instance;
+                service.setSink(value -> { if ("seeked".equals(value.getString("event"))) sought.countDown(); });
+                service.prepare(session, "Stop test", file, error -> {
+                    assertNull(error); prepared.countDown();
+                });
+            });
+            assertTrue(prepared.await(10, TimeUnit.SECONDS));
+            activity.onActivity(a -> PlaybackService.instance.seek(10));
+            assertTrue(sought.await(5, TimeUnit.SECONDS));
+            Call other = new Call("state", "different-session");
+            plugin[0].state(other); other.await();
+            assertEquals("AUDIO_STALE", other.code); assertNull(other.state);
+            activity.onActivity(a -> {
+                // Stop on the same looper turn, before onSeekComplete can confirm the target.
+                PlaybackService.instance.seek(16);
+                PlaybackService.instance.control("stop");
+            });
+            Call state = new Call("state", session), seek = new Call("command", session);
+            seek.getData().put("action", "seek"); seek.getData().put("revision", 1); seek.getData().put("position", 18);
+            plugin[0].state(state); plugin[0].command(seek);
+            for (Call call : new Call[] { state, seek }) {
+                call.await();
+                assertEquals("AUDIO_STALE", call.code);
+                assertEquals(session, call.state.getString("session"));
+                assertEquals(10, call.state.getDouble("position"), .1);
+                assertFalse(call.state.getBoolean("ready"));
+                assertFalse(call.state.getBoolean("seeking"));
+            }
+            assertFalse(file.exists());
+        }
+    }
+
     @Test public void nativeClockAndControlsContinueWithoutWebView() throws Exception {
         var instrumentation = InstrumentationRegistry.getInstrumentation();
         Context context = instrumentation.getTargetContext();
@@ -31,13 +100,7 @@ public class PlaybackServiceTest {
         context.startActivity(new Intent(context, MainActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
         assertTrue(context.bindService(new Intent(context, PlaybackService.class), connection, Context.BIND_AUTO_CREATE));
         assertTrue(connected.await(5, TimeUnit.SECONDS));
-        File file = File.createTempFile("test-playback-", ".wav", context.getCacheDir());
-        int samples = 8000 * 20;
-        ByteBuffer bytes = ByteBuffer.allocate(44 + samples * 2).order(ByteOrder.LITTLE_ENDIAN);
-        bytes.put("RIFF".getBytes()).putInt(36 + samples * 2).put("WAVEfmt ".getBytes()).putInt(16)
-            .putShort((short) 1).putShort((short) 1).putInt(8000).putInt(16000).putShort((short) 2).putShort((short) 16)
-            .put("data".getBytes()).putInt(samples * 2);
-        try (FileOutputStream out = new FileOutputStream(file)) { out.write(bytes.array()); }
+        File file = mediaFile(context);
         try {
             instrumentation.runOnMainSync(() -> service[0].prepare("test-session", "Playback test", file, message -> {
                 error[0] = message; prepared.countDown();

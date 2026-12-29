@@ -30,18 +30,19 @@ export function resumeAt(position, duration) {
  */
 export function createProgressSaver(audio, save, stage) {
   let id = '', written = -1, lastAt = -Infinity;
+  const position = () => audio.ended ? 0 : Math.max(0, Number(audio.progressTime ?? audio.currentTime) || 0);
   // 切后台 / 离开页面: 先同步暂存 (见 library.stagePosition), 再照常写库。页面可能
   // 随即被销毁或冻结, 那次事务不一定来得及提交。
   const leave = () => {
     if (id && stage) {
-      try { stage(id, audio.ended ? 0 : Math.max(0, Number(audio.currentTime) || 0)); }
+      try { stage(id, position()); }
       catch { /* 暂存失败时仍尝试写库 */ }
     }
     write(true);
   };
   const write = (force) => {
     if (!id) return;
-    const seconds = audio.ended ? 0 : Math.max(0, Number(audio.currentTime) || 0);
+    const seconds = position();
     const now = performance.now();
     if (!force && now - lastAt < SAVE_EVERY) return;
     if (Math.abs(seconds - written) < 0.5) return;
