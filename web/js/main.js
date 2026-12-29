@@ -468,7 +468,9 @@ function bindSourceLifecycle() {
   window.addEventListener('pagehide', (event) => {
     generation++;
     if (!objUrl) return;
-    if (event.persisted) saved ??= { time: audio.ended ? 0 : audio.currentTime, rate: audio.playbackRate };
+    if (event.persisted) saved ??= {
+      time: player.positionReady ? (audio.ended ? 0 : audio.currentTime) : null, rate: audio.playbackRate,
+    };
     player.suspendProgress(true);
     audio.pause();
     audio.removeAttribute('src');
@@ -490,7 +492,7 @@ function bindSourceLifecycle() {
       audio.playbackRate = saved.rate;
       audio.addEventListener('loadedmetadata', () => {
         if (current !== generation) return;
-        audio.currentTime = saved.time;
+        if (saved.time !== null) audio.currentTime = saved.time;
         saved = null;
         player.suspendProgress(false);
         engine.kick();
@@ -559,11 +561,11 @@ async function load(id, forceSetup) {
   audio = isVideo ? $('video') : $('audio');
   if (audio === $('audio') && nativeApp()?.audioPlayer) {
     const { NativeAudio } = await import('./native-audio.js');
-    audio = new NativeAudio(nativeApp().audioPlayer, playbackSource);
+    audio = new NativeAudio(nativeApp().audioPlayer, playbackSource, () => player.positionReady);
   }
   if (isVideo && nativeApp()?.nativeVideoAudio) {
     const { NativeVideo } = await import('./native-video.js');
-    audio = new NativeVideo(nativeApp().audioPlayer, $('video'), videoSource);
+    audio = new NativeVideo(nativeApp().audioPlayer, $('video'), videoSource, () => player.positionReady);
   }
   engine.audio = audio;
   audio.addEventListener('play', stopWordPronunciation);

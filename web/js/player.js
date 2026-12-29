@@ -91,7 +91,20 @@ export function setupPlayer(ctx) {
   window.addEventListener('pagehide', overlays.reset);
   // 没传写库回调 (某些测试 / 只读场景) 就不记进度, 播放本身不受影响
   const progress = ctx.savePosition ? createProgressSaver(audio, ctx.savePosition, ctx.stagePosition) : null;
-  let currentId = '';
+  // Only a positioned track owns the media clock. Metadata can arrive before
+  // the transcript (and thus the initial seek), or the other way around.
+  let currentId = '', pendingTrack = null;
+  const positionTrack = () => {
+    if (!pendingTrack) return;
+    const { id, position, startAt } = pendingTrack;
+    pendingTrack = null;
+    const explicit = Number.isFinite(startAt) && startAt >= 0;
+    const at = explicit ? startAt : resumeAt(position, engine.track?.duration || audio.duration || 0);
+    // WebKit needs an explicit first seek to show a paused video frame, even at zero.
+    if (explicit || at > 0 || audio.tagName === 'VIDEO') engine.seek(at);
+    currentId = String(id || '');
+    progress?.begin(currentId);
+  };
 
   const syncPlayback = () => {
     const playing = !audio.paused && !audio.ended;
@@ -105,6 +118,7 @@ export function setupPlayer(ctx) {
   for (const event of ['play', 'pause', 'ended', 'emptied']) audio.addEventListener(event, syncPlayback);
   syncPlayback();
   audio.addEventListener('loadedmetadata', () => {
+    positionTrack();
     const dur = audio.duration;
     if (Number.isFinite(dur)) {
       dom.timeTotal.textContent = fmtTime(dur);
@@ -136,6 +150,7 @@ export function setupPlayer(ctx) {
   return {
     toggle,
     overlays,
+    get positionReady() { return !!currentId; },
     // load() on a detached element emits timeupdate at zero. Ignore it until the clock is restored.
     suspendProgress(on) { progress?.begin(on ? '' : currentId); },
     /**
@@ -144,19 +159,11 @@ export function setupPlayer(ctx) {
      */
     setTrack({ id = '', title = '', position = 0, startAt } = {}) {
       overlays.reset();
-      currentId = String(id || '');
-      progress?.begin(currentId);
+      currentId = '';
+      progress?.begin('');
+      pendingTrack = { id, position, startAt };
       media.setTrack({ title });
-      const explicit = Number.isFinite(startAt) && startAt >= 0;
-      const at = explicit ? startAt : resumeAt(position, engine.track?.duration || audio.duration || 0);
-      // An explicit initial video seek dismisses the poster/black frame on WebKit,
-      // even when this is the first visit and the restored position is zero.
-      if (!explicit && at <= 0 && audio.tagName !== 'VIDEO') return;
-      // 元数据还没读完时写 currentTime 会被忽略, 等一次 loadedmetadata 再跳
-      if (audio.readyState >= 1) engine.seek(at);
-      else audio.addEventListener('loadedmetadata', () => {
-        if (currentId === id) engine.seek(at);
-      }, { once: true });
+      if (audio.readyState >= 1) positionTrack();
     },
   };
 }

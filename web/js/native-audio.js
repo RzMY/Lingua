@@ -25,7 +25,7 @@ const base64 = (blob, signal) => new Promise((resolve, reject) => {
 });
 
 export class NativeAudio extends EventTarget {
-  constructor(bridge, reloadSource) {
+  constructor(bridge, reloadSource, positionReady = () => true) {
     super();
     this.bridge = bridge; this.nativeAudio = true;
     this.src = ''; this.readyState = 0; this.duration = NaN; this.error = null;
@@ -44,7 +44,8 @@ export class NativeAudio extends EventTarget {
       // Library-backed sessions can reopen the file instead of pinning it across history entries.
       if (this._record && this.readyState && event.persisted !== false && !this._detached) {
         this._detached = { record: this._record, blob: reloadSource ? null : this._blob,
-          position: this.currentTime, rate: this._rate, loop: this._loop };
+          // A prepared session can still be waiting for the initial subtitle/favorite lookup.
+          position: positionReady() ? this.currentTime : null, rate: this._rate, loop: this._loop };
       }
       void this.release();
     });
@@ -73,7 +74,9 @@ export class NativeAudio extends EventTarget {
       else await retryMediaRead(restore);
       if (generation !== this._generation) return;
       this._detached = null;
-      this.playbackRate = saved.rate; this.currentTime = saved.position; this.setLoop(saved.loop);
+      this.playbackRate = saved.rate;
+      if (saved.position !== null) this.currentTime = saved.position;
+      this.setLoop(saved.loop);
     } catch (error) {
       if (generation === this._generation) this._fail(error);
     }
@@ -84,7 +87,7 @@ export class NativeAudio extends EventTarget {
   get currentTime() {
     // A cached restore may be interrupted before the replacement session has
     // metadata. Keep the old clock visible to the progress saver in that gap.
-    const position = this._detached && !this.readyState ? this._detached.position : this._position;
+    const position = this.readyState ? this._position : (this._detached?.position ?? this._position);
     const advance = !this.paused && !this._waiting && !this.seeking ? (performance.now() - this._anchor) / 1000 * this._rate : 0;
     return clamp(position + advance, 0, Number.isFinite(this.duration) ? this.duration : Infinity);
   }

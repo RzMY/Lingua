@@ -16,11 +16,13 @@ const settle = async () => { for (let i = 0; i < 60; i++) await new Promise((r) 
 
 // Run the real player, storage, FileReader and native adapter. Only the OS bridge
 // and the backing IDB service are simulated. IDB returns cross-window buffers.
-async function player(t, { readError, missing, disconnected, fresh, native = true, loseAppend } = {}) {
+async function player(t, {
+  readError, missing, disconnected, fresh, native = true, loseAppend, holdData, video, favoriteAt,
+} = {}) {
   const { window: w } = new JSDOM(html, { url: 'https://localhost/player.html?track=lesson&debug',
     runScripts: 'outside-only', pretendToBeVisual: true });
   t.after(() => { w.dispatchEvent(new w.PageTransitionEvent('pagehide')); w.close(); });
-  const db = createFakeIndexedDB(), calls = [], messages = [], failures = [];
+  const db = createFakeIndexedDB(), calls = [], seeks = [], messages = [], failures = [];
   const find = selector => w.document.querySelector(selector);
   w.console.error = (...args) => failures.push(args);
   w.matchMedia = () => ({ matches: false, addEventListener() {} });
@@ -33,9 +35,16 @@ async function player(t, { readError, missing, disconnected, fresh, native = tru
   w.localStorage.setItem('linguatrack.track.lesson', JSON.stringify({ tr: 0 }));
   const track = { id: 'lesson', title: 'Lesson', position: 8.9, duration: 60,
     audio: { name: 'lesson.wav', size: 3, type: 'audio/wav' } };
+  if (video) track.audio = { name: 'lesson.mp4', size: 3, type: 'video/mp4' };
+  if (favoriteAt != null) {
+    w.history.replaceState(null, '', '?track=lesson&debug&favorite=entry');
+    const favorite = { id: 'entry', track: 'lesson', kind: 'sentence', context: 'Lesson',
+      sentence: 0, word: -1, start: favoriteAt };
+    db.data.set('favorites', new Map([['entry', { v: favorite }]]));
+  }
   db.data.set('tracks', new Map([['lesson', { v: track }]]));
   db.data.set('data', new Map([['lesson', { v: { id: 'lesson', language: 'en', audio: { duration: 60 },
-    sentences: [{ start: 0, end: 20, text: 'Lesson', words: [{ text: 'Lesson' }] }] } }]]));
+    sentences: [{ start: favoriteAt ?? 0, end: 20, text: 'Lesson', words: [{ text: 'Lesson' }] }] } }]]));
   if (!missing) {
     db.data.set('audio', new Map([['lesson', { v: { storage: 'chunks-v1', prefix: 'p', count: 1, size: 3 } }]]));
     db.data.set('audioChunks', new Map([['p|0', { v: new Uint8Array([1, 2, 3]).buffer }]]));
@@ -45,7 +54,10 @@ async function player(t, { readError, missing, disconnected, fresh, native = tru
   if (fresh) Object.defineProperty(w.HTMLIFrameElement.prototype, 'contentWindow', {
     get: () => ({ indexedDB: fresh(db) }),
   });
-  db.holdRequest = (tx) => { if (tx.names.includes('audioChunks')) calls.push('source'); return false; };
+  db.holdRequest = (tx) => {
+    if (tx.names.includes('audioChunks')) calls.push('source');
+    return holdData && tx.names.includes('data');
+  };
   const original = w.FileReader.prototype.readAsDataURL;
   let reads = 0;
   w.FileReader.prototype.readAsDataURL = function (blob) {
@@ -56,7 +68,7 @@ async function player(t, { readError, missing, disconnected, fresh, native = tru
     queueMicrotask(() => this.dispatchEvent(new w.Event('error')));
   };
   let state;
-  if (native) w.LinguaNative = { platform: 'ios', async markReady() {}, audioPlayer: {
+  if (native) w.LinguaNative = { platform: 'ios', nativeVideoAudio: video, async markReady() {}, audioPlayer: {
     async begin({ session }) {
       calls.push('begin');
       state = { session, serial: 1, position: 0, duration: 60, rate: 1, paused: true, ready: true, revision: 0 };
@@ -70,7 +82,8 @@ async function player(t, { readError, missing, disconnected, fresh, native = tru
       }
     },
     async prepare() { calls.push('prepare'); return state; },
-    async command({ revision, position, rate }) {
+    async command({ action, revision, position, rate }) {
+      if (action === 'seek') seeks.push(position);
       return state = { ...state, revision, serial: state.serial + 1, position: position ?? state.position, rate: rate ?? state.rate };
     },
     async release() { calls.push('release'); },
@@ -81,7 +94,11 @@ async function player(t, { readError, missing, disconnected, fresh, native = tru
   }).observe(node, { childList: true, subtree: true, attributes: true });
   w.eval(outputFiles[0].text);
   await settle();
-  return { w, db, calls, messages, failures, find, box, media: w.LT.engine.audio,
+  return { w, db, calls, seeks, messages, failures, find, box, media: w.LT.engine.audio,
+    releaseData() {
+      holdData = false;
+      for (const tx of db.transactions) if (tx.names.includes('data')) tx.release();
+    },
     visit: (type) => w.dispatchEvent(new w.PageTransitionEvent(type, { persisted: true })) };
 }
 
@@ -147,6 +164,8 @@ test('history restoration retries the native transfer without losing the saved c
 for (const native of [false, true]) {
   test(`an original removed while cached offers repair and never stages a zero clock (native=${native})`, async (t) => {
     const h = await player(t, { native });
+    // jsdom does not decode the web source. Let its initial seek run before simulating playback.
+    if (!native) h.media.dispatchEvent(new h.w.Event('loadedmetadata'));
     h.media.currentTime = 12;
     await settle();
     h.visit('pagehide');
@@ -268,4 +287,84 @@ test('a cached return does not wait for a bridge callback discarded during navig
   assert.equal(h.media.currentTime, 8.9);
   assert.equal(h.w.LT.track.S, 1);
   assert.deepEqual(h.failures, []);
+});
+
+for (const video of [false, true]) {
+  for (const dataFirst of [true, false]) {
+    test(`history during subtitle lookup applies the initial seek once (video=${video}, dataFirst=${dataFirst})`, async (t) => {
+      const h = await player(t, { holdData: true, video });
+      assert.ok(h.calls.includes('prepare'));
+      assert.equal(h.w.LT.track, null);
+      h.visit('pagehide');
+      assert.equal(h.w.localStorage.getItem('linguatrack.positions.v1'), null);
+      if (dataFirst) h.releaseData();
+      h.visit('pageshow');
+      await settle();
+      if (!dataFirst) {
+        assert.equal(h.media.readyState, 4);
+        assert.equal(h.w.LT.track, null);
+        assert.equal(h.db.data.get('tracks').get('lesson').v.position, 8.9);
+        h.releaseData();
+        await settle();
+      }
+      assert.equal(h.w.LT.track.S, 1);
+      assert.deepEqual(h.seeks, [8.9]);
+      assert.equal(h.media.currentTime, 8.9);
+      assert.equal(h.db.data.get('tracks').get('lesson').v.position, 8.9);
+      assert.equal(h.media.paused, true);
+      assert.deepEqual(h.failures, []);
+      h.visit('pagehide');
+      assert.equal(JSON.parse(h.w.localStorage.getItem('linguatrack.positions.v1')).lesson.position, 8.9);
+    });
+  }
+}
+
+test('a favorite takes priority over saved progress after two interrupted video loads', async (t) => {
+  const h = await player(t, { video: true, holdData: true, favoriteAt: 15 });
+  h.visit('pagehide');
+  h.visit('pageshow');
+  await settle();
+  assert.equal(h.w.LT.track, null);
+  assert.equal(h.db.data.get('tracks').get('lesson').v.position, 8.9);
+  h.visit('pagehide');
+  assert.equal(h.w.localStorage.getItem('linguatrack.positions.v1'), null);
+  h.releaseData();
+  h.visit('pageshow');
+  await settle();
+  assert.deepEqual(h.seeks, [15]);
+  assert.equal(h.media.currentTime, 15);
+  assert.equal(h.db.data.get('tracks').get('lesson').v.position, 15);
+  assert.deepEqual(h.failures, []);
+});
+
+test('a deliberate return to zero survives history after the initial seek', async (t) => {
+  const h = await player(t);
+  h.media.currentTime = 0;
+  await settle();
+  h.visit('pagehide');
+  h.visit('pageshow');
+  await settle();
+  assert.deepEqual(h.seeks, [8.9, 0, 0]);
+  assert.equal(h.media.currentTime, 0);
+  assert.equal(h.db.data.get('tracks').get('lesson').v.position, 0);
+});
+
+test('web history before metadata cannot overwrite or stage the initial seek', async (t) => {
+  const h = await player(t, { native: false, holdData: true });
+  h.visit('pagehide');
+  h.releaseData();
+  h.visit('pageshow');
+  await settle();
+  assert.equal(h.w.LT.track.S, 1);
+  h.media.dispatchEvent(new h.w.Event('timeupdate'));
+  await settle();
+  assert.equal(h.db.data.get('tracks').get('lesson').v.position, 8.9);
+  h.visit('pagehide');
+  assert.equal(h.w.localStorage.getItem('linguatrack.positions.v1'), null);
+  h.visit('pageshow');
+  await settle();
+  h.media.dispatchEvent(new h.w.Event('loadedmetadata'));
+  assert.equal(h.media.currentTime, 8.9);
+  h.visit('pagehide');
+  assert.equal(JSON.parse(h.w.localStorage.getItem('linguatrack.positions.v1')).lesson.position, 8.9);
 });

@@ -45,8 +45,8 @@ function snapshot(video) {
 }
 
 export class NativeVideo extends NativeAudio {
-  constructor(bridge, video, reloadSource) {
-    super(bridge, reloadSource);
+  constructor(bridge, video, reloadSource, positionReady) {
+    super(bridge, reloadSource, positionReady);
     this.video = video; this._url = ''; this._volume = 1; this._muted = false;
     this._visualPlaying = false; this._visualRequest = null; this._visualSeek = null;
     this._visualRate = 1; this._correction = 0; this._needsAlign = true; this._settleUntil = 0;
