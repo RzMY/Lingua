@@ -758,8 +758,7 @@ test('visual rate correction in system PiP never changes the native playback rat
   assert.equal(h.audio.playbackRate, 1.5);
 });
 
-test('MP4 video transfers only its lossless audio track and unsupported remux falls back', async (t) => {
-  const h = harness(t, {}, { video: true });
+function mp4Fixture(packets, gap, reverse = false) {
   const atom = (type, ...parts) => {
     const body = Buffer.concat(parts), b = Buffer.alloc(body.length + 8);
     b.writeUInt32BE(b.length); b.write(type, 4); body.copy(b, 8); return b;
@@ -768,27 +767,105 @@ test('MP4 video transfers only its lossless audio track and unsupported remux fa
     const b = Buffer.alloc(values.length * 4); values.forEach((v, i) => b.writeUInt32BE(v, i * 4)); return b;
   };
   const ftyp = atom('ftyp', Buffer.from('isom0000'));
-  const audioBytes = Buffer.from([7, 8, 9, 10]);
+  const positions = [], parts = [];
+  let at = ftyp.length + 8;
+  for (const packet of packets) {
+    positions.push(at); parts.push(packet, gap); at += packet.length + gap.length;
+  }
+  const sizes = packets.map(p => p.length);
+  if (reverse) { positions.reverse(); sizes.reverse(); }
   const entry = Buffer.alloc(28); entry.writeUInt16BE(2, 16); entry.writeUInt32BE(48000 * 65536, 24);
   const audioTrack = atom('trak', atom('mdia', atom('mdhd', words(0, 0, 0, 48000, 1024)),
     atom('hdlr', words(0, 0), Buffer.from('soun')), atom('minf', atom('stbl',
-      atom('stsd', words(0, 1), atom('mp4a', entry)), atom('stsz', words(0, 4, 1)),
-      atom('stsc', words(0, 1, 1, 1, 1)), atom('stco', words(0, 1, ftyp.length + 8))))));
+      atom('stsd', words(0, 1), atom('mp4a', entry)), atom('stsz', words(0, 0, packets.length, ...sizes)),
+      atom('stsc', words(0, 1, 1, 1, 1)), atom('stco', words(0, packets.length, ...positions))))));
   const videoTrack = atom('trak', atom('mdia', atom('hdlr', words(0, 0), Buffer.from('vide'))));
-  const bytes = Buffer.concat([ftyp, atom('mdat', audioBytes, Buffer.alloc(2 * 1024 * 1024)),
+  const bytes = Buffer.concat([ftyp, atom('mdat', ...parts),
     atom('moov', atom('mvhd', Buffer.alloc(100)), videoTrack, audioTrack)]);
+  return { bytes, fragmented: Buffer.concat([ftyp, atom('moof'), atom('mdat', packets[0])]) };
+}
+
+test('MP4 video transfers only its lossless audio track and unsupported remux falls back', async (t) => {
+  const h = harness(t, {}, { video: true });
+  h.w.LinguaNative = { platform: 'android' };
+  const audioBytes = Buffer.from([7, 8, 9, 10]);
+  const { bytes, fragmented } = mp4Fixture([audioBytes], Buffer.alloc(2 * 1024 * 1024));
   await h.audio.attach(new h.w.Blob([bytes], { type: 'video/mp4' }), { audio: { name: 'movie.mp4' } });
   const transferred = Buffer.concat(h.chunks);
   assert.ok(transferred.length < 1024, `${bytes.length} video bytes must not cross the bridge`);
   assert.equal(h.calls.find(([name]) => name === 'begin')[1].extension, 'm4a');
   assert.equal(transferred.includes(Buffer.from('vide')), false);
   assert.deepEqual(transferred.subarray(-4), audioBytes);
-  const fragmented = Buffer.concat([ftyp, atom('moof'), atom('mdat', audioBytes)]);
   h.chunks.length = 0;
   await h.audio.attach(new h.w.Blob([fragmented]), { audio: { name: 'fragmented.mp4' } });
   assert.deepEqual(Buffer.concat(h.chunks), fragmented);
   assert.equal(h.calls.filter(([name]) => name === 'begin').at(-1)[1].extension, 'mp4');
 });
+
+test('Android streams interleaved MP4 from bounded windows, preserving the original picture and M4A bytes', async t => {
+  const h = harness(t, {}, { video: true });
+  const packets = Array.from({ length: 2048 }, (_, i) => Buffer.alloc(600 + i % 7, i % 251));
+  const { bytes } = mp4Fixture(packets, Buffer.alloc(2048, 255));
+  const file = new h.w.File([bytes], 'lesson.mp4'), record = { audio: { name: file.name } };
+  h.w.LinguaNative = { platform: 'ios' };
+  await h.audio.attach(file, record);
+  const expected = Buffer.concat(h.chunks);
+  h.chunks.length = h.calls.length = 0;
+  h.w.LinguaNative.platform = 'android';
+  const reads = [], progress = [], slice = file.slice.bind(file);
+  file.slice = (a, b) => { reads.push(b - a); return slice(a, b); };
+  await h.audio.attach(file, record, (n, size) => progress.push([n, size]));
+  const begin = h.calls.find(([key]) => key === 'begin')[1];
+  assert.equal(begin.extension, 'm4a');
+  assert.equal(begin.size, expected.length);
+  assert.equal(begin.cacheKey, undefined);
+  assert.equal(h.audio.sourceBlob, file);
+  assert.equal(h.video.src, h.audio.mediaUrl);
+  assert.deepEqual(Buffer.concat(h.chunks), expected);
+  assert.ok(reads.length <= 8, `unexpected slice count ${reads.length}`);
+  assert.ok(Math.max(...reads) <= 2 * 1024 * 1024);
+  const block = 384 * 1024;
+  assert.deepEqual(h.calls.filter(([key]) => key === 'append').map(([, v]) => v.offset), [0, block, 2 * block, 3 * block]);
+  assert.deepEqual(progress, [block, 2 * block, 3 * block, expected.length].map(n => [n, expected.length]));
+});
+
+test('Android splits oversized MP4 chunks and follows the index across backward offsets', async t => {
+  const h = harness(t, {}, { video: true });
+  h.w.LinguaNative = { platform: 'android' };
+  const packets = [Buffer.from([1, 2, 3]), Buffer.alloc(2 * 1024 * 1024 + 11, 7), Buffer.from([4, 5])];
+  const { bytes } = mp4Fixture(packets, Buffer.alloc(1024), true);
+  const input = new h.w.File([bytes], 'movie.mp4'), slice = input.slice.bind(input);
+  input.slice = (a, b) => { assert.ok(b - a <= 2 * 1024 * 1024); return slice(a, b); };
+  await h.audio.attach(input, { audio: { name: input.name } });
+  const expected = Buffer.concat(packets.reverse());
+  assert.deepEqual(Buffer.concat(h.chunks).subarray(-expected.length), expected);
+});
+
+for (const failure of ['pagehide', 'disk full', 'short read']) {
+  test(`Android MP4 streaming stops and releases the partial session on ${failure}`, async t => {
+    const h = harness(t, {}, { video: true });
+    h.w.LinguaNative = { platform: 'android' };
+    const { bytes } = mp4Fixture([Buffer.alloc(5 * 1024 * 1024)], Buffer.alloc(1024));
+    const input = new h.w.File([bytes], 'movie.mp4'), slice = input.slice.bind(input);
+    let reads = 0, writes = 0;
+    input.slice = (a, b) => {
+      if (b - a >= 1024 * 1024 && ++reads === 2 && failure === 'short read') return slice(a, b - 1);
+      return slice(a, b);
+    };
+    h.bridge.append = async () => {
+      writes++;
+      if (failure === 'pagehide') h.w.dispatchEvent(new h.w.Event('pagehide'));
+      if (failure === 'disk full') throw Error(failure);
+    };
+    await assert.rejects(h.audio.attach(input, { audio: { name: input.name } }),
+      failure === 'disk full' ? /disk full/ : { name: failure === 'pagehide' ? 'AbortError' : 'NotReadableError' });
+    assert.equal(reads, failure === 'short read' ? 2 : 1);
+    assert.equal(writes, failure === 'short read' ? 5 : 1);
+    assert.deepEqual(h.calls.map(([key]) => key), ['begin', 'release']);
+    assert.equal(h.audio.src, '');
+    assert.equal(h.video.hasAttribute('src'), false);
+  });
+}
 
 test('iOS can restore a paused position before the first frame without playing from zero', async (t) => {
   const h = harness(t, {}, { video: true });

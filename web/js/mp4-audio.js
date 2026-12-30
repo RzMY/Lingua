@@ -1,6 +1,8 @@
-/** Lossless MP4 audio remux. Read only the index; media stays in file-backed Blob slices. */
+/** Lossless MP4 audio remux for export, segmented decoding and native playback. */
 import { locateOffset } from './util.js';
 const MAX_INDEX = 32 * 1024 * 1024;
+const READ_WINDOW = 2 * 1024 * 1024;
+const MAX_GAP = 128 * 1024;
 const fail = (reason) => { throw new Error(`${reason}。请先用本地媒体工具导出音频后再导入`); };
 const tag = (v, p) => String.fromCharCode(...new Uint8Array(v.buffer, v.byteOffset + p, 4));
 function boxes(v, start = 0, end = v.byteLength) {
@@ -33,12 +35,70 @@ function atom(type, payload) {
   out.set(payload, 8); return out;
 }
 
-export async function extractMp4Audio(file, { signal, onStage = () => {}, segmented = false } = {}) {
-  const read = async (start, length) => {
-    signal?.throwIfAborted();
-    const bytes = await file.slice(start, start + length).arrayBuffer();
-    signal?.throwIfAborted(); return new DataView(bytes);
-  };
+const offsetAt = (table, at, width) => width === 8 ? Number(table.getBigUint64(at)) : table.getUint32(at);
+
+async function readBytes(file, start, end, signal) {
+  signal?.throwIfAborted();
+  const bytes = await file.slice(start, end).arrayBuffer();
+  signal?.throwIfAborted();
+  if (bytes.byteLength !== end - start) throw new DOMException('Short media read', 'NotReadableError');
+  return bytes;
+}
+
+// Android WebView keeps every file-backed slice alive in a composite File.
+// Walk the original and remapped offsets instead. Adjacent output offsets give
+// the exact chunk lengths, so no per-chunk Blob or second sample index is needed.
+function audioStream(file, header, size, input, output, width) {
+  const count = input.byteLength / width;
+  const position = i => offsetAt(input, i * width, width);
+  const target = i => i === count ? size : offsetAt(output, i * width, width);
+  const length = i => target(i + 1) - target(i);
+  // Skip large video-only gaps and backward offsets. A single audio chunk
+  // larger than the window is split across as many reads as needed.
+  function windowEnd(i, base, end) {
+    const limit = base + READ_WINDOW;
+    for (let j = i + 1; j < count && end < limit; j++) {
+      const next = position(j);
+      if (next < end || next - end > MAX_GAP || next >= limit) break;
+      end = next + length(j);
+    }
+    return Math.min(end, limit);
+  }
+  return { size, async *chunks(signal, chunkSize) {
+    if (!Number.isSafeInteger(chunkSize) || chunkSize < 1) throw new RangeError('Invalid audio chunk size');
+    let at = 0;
+    while (at + chunkSize <= header.length) {
+      signal.throwIfAborted();
+      yield header.subarray(at, at + chunkSize);
+      at += chunkSize;
+    }
+    let block = new Uint8Array(chunkSize), used = header.length - at;
+    block.set(header.subarray(at));
+    let base = 0, bytes = new Uint8Array();
+    for (let i = 0; i < count; i++) {
+      let pos = position(i);
+      const end = pos + length(i);
+      while (pos < end) {
+        signal.throwIfAborted();
+        if (pos < base || pos >= base + bytes.length) {
+          base = pos;
+          bytes = new Uint8Array(await readBytes(file, base, windowEnd(i, base, end), signal));
+        }
+        const n = Math.min(end - pos, base + bytes.length - pos, chunkSize - used);
+        block.set(bytes.subarray(pos - base, pos - base + n), used);
+        used += n; pos += n;
+        if (used === chunkSize) {
+          yield block;
+          block = new Uint8Array(chunkSize); used = 0;
+        }
+      }
+    }
+    if (used) yield block.subarray(0, used);
+  } };
+}
+
+export async function extractMp4Audio(file, { signal, onStage = () => {}, segmented = false, streaming = false } = {}) {
+  const read = async (start, length) => new DataView(await readBytes(file, start, start + length, signal));
   // Walk top-level box headers, including moov at EOF, without reading mdat/video bytes.
   let index = null;
   const media = [];
@@ -105,11 +165,16 @@ export async function extractMp4Audio(file, { signal, onStage = () => {}, segmen
   }
   // Preserve the audio track and its edit list; omit video tracks and their indexes.
   const mvhd = child(v, moov, 'mvhd');
-  const movieHeader = new Uint8Array(v.buffer.slice(mvhd.start, mvhd.end));
-  const trackBytes = new Uint8Array(v.buffer.slice(trak.start, trak.end)), trackView = new DataView(trackBytes.buffer);
+  const movieHeader = new Uint8Array(v.buffer, mvhd.start, mvhd.end - mvhd.start);
+  const trackBytes = new Uint8Array(v.buffer, trak.start, trak.end - trak.start);
   const ftyp = atom('ftyp', new Uint8Array([77, 52, 65, 32, 0, 0, 0, 0, 77, 52, 65, 32, 105, 115, 111, 109, 109, 112, 52, 50]));
   // Use an extended mdat header; co64 input retains 64-bit output offsets.
-  const start = ftyp.length + 8 + movieHeader.length + trackBytes.length + 16;
+  const trackStart = ftyp.length + 8 + movieHeader.length;
+  const start = trackStart + trackBytes.length + 16;
+  const table = offsets.data + 8;
+  const header = segmented ? null : concat([ftyp, words(8 + movieHeader.length + trackBytes.length, 0x6d6f6f76),
+    movieHeader, trackBytes, words(1, 0x6d646174, 0, 0)]);
+  const output = header && new DataView(header.buffer, trackStart + table - trak.start, chunks * width);
   const positions = segmented ? new Float64Array(samples) : null;
   const sizes = segmented ? new Uint32Array(samples) : null;
   const parts = []; let total = 0, sample = 0, run = 0;
@@ -120,8 +185,7 @@ export async function extractMp4Audio(file, { signal, onStage = () => {}, segmen
     if (sample + count > samples) fail('MP4 音频样本数量无效');
     let length = fixed * count;
     if (!fixed) for (let s = 0; s < count; s++) length += v.getUint32(stsz.data + 12 + (sample + s) * 4);
-    const at = offsets.data + 8 + i * width;
-    const offset = width === 8 ? Number(v.getBigUint64(at)) : v.getUint32(at);
+    const offset = offsetAt(v, table + i * width, width);
     if (!Number.isSafeInteger(offset) || !media.some((m) => offset >= m.start && offset + length <= m.end)) fail('MP4 音频位置超出媒体数据');
     if (segmented) {
       let cursor = offset;
@@ -131,20 +195,23 @@ export async function extractMp4Audio(file, { signal, onStage = () => {}, segmen
       }
     }
     if (width === 4 && start + total > 0xffffffff) fail('提取音轨超过 MP4 位置索引上限');
-    if (width === 8) trackView.setBigUint64(at - trak.start, BigInt(start + total));
-    else trackView.setUint32(at - trak.start, start + total);
-    if (!segmented) parts.push(file.slice(offset, offset + length));
+    if (output) {
+      if (width === 8) output.setBigUint64(i * width, BigInt(start + total));
+      else output.setUint32(i * width, start + total);
+      if (!streaming) parts.push(file.slice(offset, offset + length));
+    }
     total += length; sample += count;
   }
   if (sample !== samples || !total) fail('MP4 音频样本索引不完整');
   if (segmented) return segmentPlan({ file, v, moov, trak, mdia, mdhd, mvhd, stbl, stsd,
     positions, sizes, timescale, sampleRate, channels, duration, signal, ftyp });
-  const payload = new Uint8Array(movieHeader.length + trackBytes.length);
-  payload.set(movieHeader); payload.set(trackBytes, movieHeader.length);
-  const mdat = new Uint8Array(16), header = new DataView(mdat.buffer);
-  header.setUint32(0, 1); mdat.set([109, 100, 97, 116], 4); header.setBigUint64(8, BigInt(total + 16));
+  new DataView(header.buffer).setBigUint64(start - 8, BigInt(total + 16));
   signal?.throwIfAborted();
-  return { file: new File([ftyp, atom('moov', payload), mdat, ...parts],
+  if (streaming) {
+    const input = new DataView(v.buffer.slice(table, table + chunks * width));
+    return { stream: audioStream(file, header, start + total, input, output, width), sampleRate, channels, duration };
+  }
+  return { file: new File([header, ...parts],
     (file.name.replace(/\.[^.]+$/, '') || 'audio') + '.lossless.m4a', { type: 'audio/mp4' }),
   sampleRate, channels, duration };
 }

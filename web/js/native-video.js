@@ -315,15 +315,17 @@ export class NativeVideo extends NativeAudio {
     const original = await super._playbackSource(blob, record);
     if (!/^(mp4|m4v|mov)$/i.test(original.extension) && !/^video\/(mp4|quicktime)$/i.test(blob.type)) return original;
     try {
-      // Keep the original video for WebKit. AVPlayer only needs the lossless
-      // audio track, so video bytes never cross the base64 plugin bridge.
-      const input = blob instanceof File ? blob : new File([blob], record.audio?.name || 'video.mp4', { type: blob.type });
-      const { file } = await extractMp4Audio(input, { signal });
-      if (file.size < blob.size) return { blob: file, extension: 'm4a' };
+      // The muted picture keeps the original. Only the lossless audio track
+      // needs to cross the bridge, even on shells without a shared file cache.
+      const streaming = window.LinguaNative?.platform === 'android';
+      const input = streaming || blob instanceof File ? blob : new File([blob], record.audio?.name || 'video.mp4', { type: blob.type });
+      const { file, stream } = await extractMp4Audio(input, { signal, streaming });
+      if (stream && stream.size < blob.size) return { ...stream, extension: 'm4a' };
+      if (file && file.size < blob.size) return { blob: file, extension: 'm4a' };
     } catch (error) {
       if (signal.aborted || mediaReadFailed(error)
           || ['NotAllowedError', 'SecurityError', 'QuotaExceededError'].includes(error?.name)) throw error;
-      // Fragmented MP4 / other codecs still use AVPlayer's original-file path.
+      // Fragmented MP4 / other codecs still use the original-file path.
     }
     return original;
   }

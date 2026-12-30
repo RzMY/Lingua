@@ -401,10 +401,13 @@ async function attachSource(signal) {
     if (!audio.nativeAudio) { attachWebMedia(source); return; }
     showState('正在加载…');
     if (source) {
+      previous = -1;
       await audio.attach(source, record, (written, total) => {
         signal.throwIfAborted();
         const percent = Math.floor(written / total * 100);
-        if (percent !== previous) showState(`正在准备本地视频… ${percent}%`, '首次打开需要建立缓存，请保持页面打开');
+        if (percent === previous) return;
+        if (source.cacheKey) showState(`正在准备本地视频… ${percent}%`, '首次打开需要建立缓存，请保持页面打开');
+        else showState(`正在准备视频音轨… ${percent}%`, '请保持页面打开');
         previous = percent;
       });
       signal.throwIfAborted();

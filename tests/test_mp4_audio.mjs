@@ -68,6 +68,12 @@ for (const tail of [true, false]) for (const co64 of [true, false]) for (const f
     assert.deepEqual([...b.subarray(offsets[0], offsets[0] + 4)], [1, 2, 3, 4]);
     assert.deepEqual([...b.subarray(offsets[1], offsets[1] + 4)], [5, 6, 7, 8]);
     assert.ok(out.file.size < 1024); assert.ok(stats().readBytes < 2048);
+    const { stream } = await extractMp4Audio(file, { streaming: true });
+    const blocks = [];
+    for await (const part of stream.chunks(new AbortController().signal, 73)) blocks.push(part);
+    assert.equal(stream.size, b.length);
+    assert.deepEqual(Buffer.concat(blocks), b, 'streaming keeps the edit list, header and sparse audio bytes');
+    assert.ok(stats().readBytes < 4096, 'skip the 500 MiB video-only gap');
   });
 }
 

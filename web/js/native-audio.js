@@ -204,10 +204,11 @@ export class NativeAudio extends EventTarget {
     let cacheHit = false;
     this._emit('loadstart');
     try {
-      if (shared) {
-        cacheHit = await this._stageVideo(blob, record, session, controller.signal, onStage);
+      const source = shared ? blob : await this._playbackSource(blob, record, controller.signal);
+      current();
+      if (source.chunks) {
+        cacheHit = await this._stageChunks(source, record, session, controller, onStage);
       } else {
-        const source = await this._playbackSource(blob, record, controller.signal); current();
         if (!source.blob.size) throw new DOMException('Empty media snapshot', 'NotReadableError');
         await this.bridge.begin({ session, size: source.blob.size, title: record.title || 'Lingua',
           extension: source.extension });
@@ -248,14 +249,16 @@ export class NativeAudio extends EventTarget {
       throw error;
     }
   }
-  async _stageVideo(source, record, session, signal, onStage) {
+  async _stageChunks(source, record, session, controller, onStage) {
+    const { signal } = controller;
     const { size, cacheKey } = source;
-    if (!Number.isSafeInteger(size) || size < 1 || !record.id) throw Error('视频清单无效，请检查原文件');
-    const extension = (record.audio?.name || 'video.mp4').split('.').pop();
-    const result = await this.bridge.begin({ session, size, cacheKey, track: record.id,
-      extension, title: record.title || 'Lingua' });
+    if (!Number.isSafeInteger(size) || size < 1 || (cacheKey && !record.id)) throw Error('视频清单无效，请检查原文件');
+    const options = cacheKey
+      ? { cacheKey, track: record.id, extension: (record.audio?.name || 'video.mp4').split('.').pop() }
+      : { extension: source.extension };
+    const result = await this.bridge.begin({ session, size, title: record.title || 'Lingua', ...options });
     signal.throwIfAborted();
-    if (result?.hit) return true;
+    if (cacheKey && result?.hit) return true;
     let offset = 0;
     const write = async (bytes) => {
       const view = ArrayBuffer.isView(bytes)
@@ -274,11 +277,12 @@ export class NativeAudio extends EventTarget {
     // Overlap at most one source read with one ordered write. Observe both
     // failures even if the other side rejects first or the page is leaving.
     let pending;
-    for await (const bytes of source.chunks(signal)) {
+    for await (const bytes of source.chunks(signal, CHUNK)) {
       await pending;
       signal.throwIfAborted();
       pending = write(bytes);
-      pending.catch(() => {});
+      // A sparse audio block may take many reads. Stop them on write failure.
+      pending.catch(error => controller.abort(error));
     }
     await pending;
     if (offset !== size) throw Error('视频分块不完整，请检查原文件');
