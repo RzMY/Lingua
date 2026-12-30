@@ -28,7 +28,8 @@ public class PlaybackService extends Service {
     private MediaSession mediaSession;
     private AudioManager audioManager;
     private AudioFocusRequest focusRequest;
-    private boolean focusHeld, resumeOnFocus, ready, playing, ended, seeking, foreground, appActive = true;
+    private AudioManager.OnAudioFocusChangeListener focusListener;
+    private boolean resumeOnFocus, ready, playing, ended, seeking, foreground, appActive = true;
     private boolean repeatAll, waiting, releasing;
     private double loopStart = -1, loopEnd = -1;
     private float rate = 1, volume = 1;
@@ -50,15 +51,6 @@ public class PlaybackService extends Service {
             schedule();
         }
     };
-    private final AudioManager.OnAudioFocusChangeListener focusChange = change -> {
-        if (change == AudioManager.AUDIOFOCUS_GAIN) {
-            if (resumeOnFocus) { resumeOnFocus = false; try { play(); } catch (RuntimeException ignored) { pause(); } }
-        } else if (change == AudioManager.AUDIOFOCUS_LOSS || change == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT
-            || change == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK) {
-            boolean resume = playing && change != AudioManager.AUDIOFOCUS_LOSS;
-            pause(); resumeOnFocus = resume;
-        }
-    };
     private final BroadcastReceiver noisy = new BroadcastReceiver() {
         @Override public void onReceive(Context context, Intent intent) { pause(); }
     };
@@ -69,8 +61,6 @@ public class PlaybackService extends Service {
         if (Build.VERSION.SDK_INT >= 26) {
             getSystemService(NotificationManager.class).createNotificationChannel(
                 new NotificationChannel("playback", "媒体播放", NotificationManager.IMPORTANCE_LOW));
-            focusRequest = new AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
-                .setAudioAttributes(attributes()).setOnAudioFocusChangeListener(focusChange).build();
         }
         androidx.core.content.ContextCompat.registerReceiver(this, noisy,
             new IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY), androidx.core.content.ContextCompat.RECEIVER_NOT_EXPORTED);
@@ -144,8 +134,12 @@ public class PlaybackService extends Service {
             });
             player.setOnCompletionListener(mp -> {
                 if (player != expected) return;
-                if (repeatAll || loopStart >= 0) { seek(loopStart >= 0 ? loopStart : 0); player.start(); }
-                else { playing = false; ended = true; publish("ended"); }
+                if (repeatAll || loopStart >= 0) {
+                    seek(loopStart >= 0 ? loopStart : 0);
+                    if (playing) player.start();
+                } else {
+                    playing = false; ended = true; abandonFocus(); publish("ended"); schedule();
+                }
             });
             player.setOnErrorListener((mp, what, extra) -> {
                 if (player == expected) {
@@ -180,32 +174,62 @@ public class PlaybackService extends Service {
     void play() {
         if (!ready) return;
         startPlaybackService();
-        if (!focusHeld) {
-            int result = Build.VERSION.SDK_INT >= 26 ? audioManager.requestAudioFocus(focusRequest)
-                : audioManager.requestAudioFocus(focusChange, AudioManager.STREAM_MUSIC, AudioManager.AUDIOFOCUS_GAIN);
-            if (result != AudioManager.AUDIOFOCUS_REQUEST_GRANTED) throw new IllegalStateException("暂时无法取得音频焦点");
-            focusHeld = true;
-        }
+        // Explicit play during an interruption must obtain focus again.
+        if (resumeOnFocus) abandonFocus();
+        if (focusListener == null) requestFocus();
         if (ended || position() >= duration() - .01) seek(0);
+        startPlayer();
+    }
+    private void startPlayer() {
         ended = false; playing = true; resumeOnFocus = false;
         player.setPlaybackParams(new PlaybackParams().setSpeed(rate).setPitch(1));
         player.start(); publish("play"); schedule();
     }
-    void pause() {
-        resumeOnFocus = false;
+    void pause() { pause(false); }
+    private void pause(boolean transientLoss) {
         if (!ready) return;
         if (player.isPlaying()) player.pause();
         playing = false;
-        abandonFocus();
+        if (transientLoss) resumeOnFocus = true;
+        else abandonFocus();
         publish("pause"); schedule();
+    }
+    private void requestFocus() {
+        AudioManager.OnAudioFocusChangeListener listener = new AudioManager.OnAudioFocusChangeListener() {
+            @Override public void onAudioFocusChange(int change) {
+                // A callback queued before pause or a track change belongs to the old request.
+                if (focusListener != this || !ready) return;
+                if (change == AudioManager.AUDIOFOCUS_LOSS) {
+                    pause();
+                } else if (change == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT
+                        || change == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK) {
+                    // Keep the request registered for GAIN, including repeated interruptions.
+                    if (playing) pause(true);
+                } else if (change == AudioManager.AUDIOFOCUS_GAIN && resumeOnFocus) {
+                    try { startPlayer(); } catch (RuntimeException ignored) { pause(); }
+                }
+            }
+        };
+        int result;
+        if (Build.VERSION.SDK_INT >= 26) {
+            focusRequest = new AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
+                .setAudioAttributes(attributes()).setOnAudioFocusChangeListener(listener, handler).build();
+            result = audioManager.requestAudioFocus(focusRequest);
+        } else result = audioManager.requestAudioFocus(listener, AudioManager.STREAM_MUSIC, AudioManager.AUDIOFOCUS_GAIN);
+        if (result != AudioManager.AUDIOFOCUS_REQUEST_GRANTED) {
+            focusRequest = null;
+            throw new IllegalStateException("暂时无法取得音频焦点");
+        }
+        focusListener = listener;
     }
     private void abandonFocus() {
         resumeOnFocus = false;
-        if (focusHeld) {
-            if (Build.VERSION.SDK_INT >= 26) audioManager.abandonAudioFocusRequest(focusRequest);
-            else audioManager.abandonAudioFocus(focusChange);
-            focusHeld = false;
-        }
+        AudioManager.OnAudioFocusChangeListener listener = focusListener;
+        if (listener == null) return;
+        focusListener = null;
+        if (Build.VERSION.SDK_INT >= 26) audioManager.abandonAudioFocusRequest(focusRequest);
+        else audioManager.abandonAudioFocus(listener);
+        focusRequest = null;
     }
     void seek(double time) {
         if (!ready || !Double.isFinite(time)) return;

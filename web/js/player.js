@@ -2,7 +2,6 @@
 
 import { clamp, fmtTime, toast } from './util.js';
 import { errorMessage } from './errors.js';
-import { nativeApp } from './native.js';
 
 const SAVE_EVERY = 5000;   // ms: 播放中最多每 5 秒写一次进度
 const RESUME_GAP = 3;      // s: 距开头 / 结尾这么近就不值得续播
@@ -269,8 +268,8 @@ export function setupMediaSession({ audio, engine }) {
 
 function setupSeek({ audio, engine, dom }) {
   const hit = dom.seek.querySelector('.seek-hit');
-  // AVPlayer 会从每个预览点继续播放。拖动时只让 Engine 预览，避免松手重播最后一小段。
-  const seekOnRelease = audio.nativeAudio && nativeApp()?.platform === 'ios';
+  // 原生播放只在松手时定位，拖动期间由 Engine 预览时间和字幕。
+  const seekOnRelease = audio.nativeAudio;
   let rect = null, lastSet = 0, pointerId = null;
 
   const measure = () => { rect = hit.getBoundingClientRect(); engine.setRailWidth(hit.clientWidth); };

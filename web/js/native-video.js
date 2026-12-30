@@ -5,6 +5,8 @@ import { mediaReadFailed } from './media.js';
 import { watchSessionLoss } from './native.js';
 
 const SEEK_INTERVAL = 1500;
+const SEEK_TIMEOUT = 2500;
+const RESET_COOLDOWN = 10000;
 const SOFT_DRIFT = 0.08;
 const INLINE_DRIFT = 0.12; // Wall-clock seconds at the selected playback speed.
 const HARD_DRIFT = 1;
@@ -52,8 +54,7 @@ export class NativeVideo extends NativeAudio {
     this._visualRate = 1; this._correction = 0; this._needsAlign = true; this._settleUntil = 0;
     this._refreshing = false; this._resumeEpoch = 0; this._coverOnAlign = false;
     this._activityPip = false; this._still = null; this._unconfirmedFrame = false;
-    this._seekStarted = 0; this._lastDecoderReset = -Infinity;
-    video.addEventListener('seeking', () => { this._seekStarted = performance.now(); });
+    this._seekDeadline = null; this._lastDecoderReset = -Infinity;
     window.addEventListener('native-pip', ({ detail }) => {
       if (typeof detail.active === 'boolean') { this._activityPip = detail.active; this._syncVideo(); }
     });
@@ -82,8 +83,9 @@ export class NativeVideo extends NativeAudio {
         this._syncVideo();
       });
     }
-    this.addEventListener('error', () => this._clearFrame());
-    video.addEventListener('error', () => this._clearFrame());
+    const onError = () => { this._stopSeekWatch(); this._clearFrame(); };
+    this.addEventListener('error', onError);
+    video.addEventListener('error', onError);
     video.addEventListener('loadedmetadata', () => this._syncVideo());
     video.addEventListener('loadeddata', () => {
       this._stopFirstFrameWatch?.();
@@ -109,11 +111,13 @@ export class NativeVideo extends NativeAudio {
       if (this._inVideoPip() && !this._visualPlaying && this.paused) void this.play().catch((error) => this._fail(error));
     });
     video.addEventListener('seeking', () => {
+      if (video.seeking && this._seekDeadline === null) this._watchSeek();
       const internal = this._visualSeek !== null && Math.abs(video.currentTime - this._visualSeek) < 0.2;
       if (this._inVideoPip() && !internal) this.currentTime = video.currentTime;
     });
     video.addEventListener('seeked', () => {
       if (video.seeking) return;
+      this._stopSeekWatch();
       this._visualSeek = null;
       // Give the decoder time to render after a seek before judging clock drift.
       this._settleUntil = performance.now() + SEEK_INTERVAL;
@@ -236,6 +240,18 @@ export class NativeVideo extends NativeAudio {
     Promise.resolve(pending).catch(() => { /* Foreground/user activation may be needed for frames. */ })
       .finally(() => { if (this._visualRequest === pending) this._visualRequest = null; });
   }
+  _watchSeek() {
+    if (window.LinguaNative?.platform !== 'android') return;
+    const now = performance.now();
+    this._seekDeadline = Math.max(now + SEEK_TIMEOUT, this._lastDecoderReset + RESET_COOLDOWN);
+    // A paused native clock has no more timeupdates to detect a stuck seek.
+    clearTimeout(this._seekTimer);
+    this._seekTimer = setTimeout(() => this._syncVideo(), Math.ceil(this._seekDeadline - now));
+  }
+  _stopSeekWatch() {
+    clearTimeout(this._seekTimer);
+    this._seekDeadline = null;
+  }
   _syncVideo() {
     const showFrames = ((!document.hidden && this._appActive) || this._inVideoPip()) && !this._refreshing;
     const inline = this._inlineIOS();
@@ -246,10 +262,10 @@ export class NativeVideo extends NativeAudio {
       if (!this.video.paused) this.video.pause();
       return;
     }
-    if (showFrames && window.LinguaNative?.platform === 'android' && this.video.seeking
-        && performance.now() - this._seekStarted > 2500 && performance.now() - this._lastDecoderReset > 10000) {
+    if (showFrames && this.video.seeking && this._seekDeadline !== null && performance.now() >= this._seekDeadline) {
       // Some Android decoders strand a seek across stop/resume at HAVE_METADATA.
       // Reload only the silent visual element; native sound/position are untouched.
+      this._stopSeekWatch();
       this._lastDecoderReset = performance.now(); this._visualSeek = null;
       this._needsAlign = true; this._visualRequest = null;
       this.video.load(); this._playVideo(); return;
@@ -282,6 +298,8 @@ export class NativeVideo extends NativeAudio {
             this._visualSeek = position; this._settleUntil = now + SEEK_INTERVAL;
             this._unconfirmedFrame = inline && this.video.paused;
             this._watchFrame(position);
+            // Chrome sets seeking synchronously but queues the seeking event.
+            this._watchSeek();
             this.video.currentTime = position;
           }
         } else if (this._visualPlaying && now >= this._settleUntil) {
@@ -345,6 +363,7 @@ export class NativeVideo extends NativeAudio {
     }
   }
   _loadVideo(url) {
+    this._stopSeekWatch(); this._lastDecoderReset = -Infinity;
     this._url = url;
     this._needsAlign = true; this._visualSeek = null; this._settleUntil = 0; this._coverOnAlign = false;
     this._visualRequest = null; this._unconfirmedFrame = false;
@@ -374,6 +393,7 @@ export class NativeVideo extends NativeAudio {
     try { await super.play(); } finally { this._syncVideo(); }
   }
   _clearVideo() {
+    this._stopSeekWatch();
     this._stopFirstFrameWatch?.();
     this._clearFrame();
     ++this._resumeEpoch; this._refreshing = false; this._visualRequest = null; this._needsAlign = true; this._coverOnAlign = false;

@@ -14,6 +14,7 @@ import java.util.concurrent.Executors;
 /** File transfer runs off the UI thread; all player operations run on the service's main looper. */
 @CapacitorPlugin(name = "AudioPlayer")
 public class AudioPlayerPlugin extends Plugin {
+    private static final PlaybackCache CACHE = new PlaybackCache();
     private final Handler main = new Handler(Looper.getMainLooper());
     private final ExecutorService io = Executors.newSingleThreadExecutor();
     private PlaybackService playback;
@@ -34,6 +35,7 @@ public class AudioPlayerPlugin extends Plugin {
         @Override public boolean onRenderProcessGone(WebView view, RenderProcessGoneDetail detail) { clear(); return false; }
     };
     @Override public void load() {
+        io.execute(() -> CACHE.initialize(getContext().getCacheDir()));
         bound = getContext().bindService(new Intent(getContext(), PlaybackService.class), connection, Context.BIND_AUTO_CREATE);
         bridge.addWebViewListener(navigation);
     }
@@ -48,9 +50,7 @@ public class AudioPlayerPlugin extends Plugin {
             long size = call.getData().optLong("size", -1);
             if (destroyed || id.isEmpty() || size <= 0) { call.reject("媒体文件无效"); return; }
             try {
-                String ext = call.getString("extension", "bin").replaceAll("[^a-zA-Z0-9]", "");
-                if (ext.length() > 12) ext = "bin";
-                file = File.createTempFile("lingua-playback-", "." + ext, getContext().getCacheDir());
+                file = CACHE.create(getContext().getCacheDir(), call.getString("extension", "bin"));
                 output = new BufferedOutputStream(new FileOutputStream(file));
                 session = id; title = call.getString("title", "Lingua"); expected = size; written = 0;
                 call.resolve();

@@ -2,6 +2,7 @@ package app.linguatrack.mobile;
 
 import static org.junit.Assert.*;
 import android.content.*;
+import android.media.AudioManager;
 import android.os.IBinder;
 import androidx.test.core.app.ActivityScenario;
 import androidx.test.platform.app.InstrumentationRegistry;
@@ -12,6 +13,7 @@ import java.io.*;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 import org.junit.Test;
 import org.junit.runner.RunWith;
@@ -82,6 +84,56 @@ public class PlaybackServiceTest {
                 assertFalse(call.state.getBoolean("seeking"));
             }
             assertFalse(file.exists());
+        }
+    }
+
+    @Test public void transientFocusLossResumesUnlessPausedOrPermanentlyInterrupted() throws Exception {
+        Context context = InstrumentationRegistry.getInstrumentation().getTargetContext();
+        AudioManager audio = context.getSystemService(AudioManager.class);
+        AudioManager.OnAudioFocusChangeListener other = change -> {};
+        try (var activity = ActivityScenario.launch(MainActivity.class)) {
+            File file = mediaFile(context);
+            var events = new LinkedBlockingQueue<String>();
+            activity.onActivity(a -> {
+                PlaybackService service = PlaybackService.instance;
+                service.setSink(state -> {
+                    String event = state.getString("event");
+                    if ("play".equals(event) || "pause".equals(event)) events.add(event);
+                });
+                service.prepare("focus-test", "Focus test", file, error -> events.add(error == null ? "ready" : error));
+            });
+            try {
+                assertEquals("ready", events.poll(10, TimeUnit.SECONDS));
+                activity.onActivity(a -> PlaybackService.instance.play());
+                assertEquals("play", events.poll(5, TimeUnit.SECONDS));
+                assertEquals(AudioManager.AUDIOFOCUS_REQUEST_GRANTED, audio.requestAudioFocus(other,
+                    AudioManager.STREAM_MUSIC, AudioManager.AUDIOFOCUS_GAIN_TRANSIENT));
+                assertEquals("pause", events.poll(5, TimeUnit.SECONDS));
+                audio.abandonAudioFocus(other);
+                assertEquals("play", events.poll(5, TimeUnit.SECONDS));
+
+                assertEquals(AudioManager.AUDIOFOCUS_REQUEST_GRANTED, audio.requestAudioFocus(other,
+                    AudioManager.STREAM_MUSIC, AudioManager.AUDIOFOCUS_GAIN_TRANSIENT));
+                assertEquals("pause", events.poll(5, TimeUnit.SECONDS));
+                activity.onActivity(a -> PlaybackService.instance.control("pause"));
+                events.clear();
+                audio.abandonAudioFocus(other);
+                assertNull(events.poll(500, TimeUnit.MILLISECONDS));
+                activity.onActivity(a -> {
+                    assertFalse(PlaybackService.instance.isPlaying());
+                    PlaybackService.instance.play();
+                });
+                assertEquals("play", events.poll(5, TimeUnit.SECONDS));
+                assertEquals(AudioManager.AUDIOFOCUS_REQUEST_GRANTED, audio.requestAudioFocus(other,
+                    AudioManager.STREAM_MUSIC, AudioManager.AUDIOFOCUS_GAIN));
+                assertEquals("pause", events.poll(5, TimeUnit.SECONDS));
+                audio.abandonAudioFocus(other);
+                assertNull(events.poll(500, TimeUnit.MILLISECONDS));
+                activity.onActivity(a -> assertFalse(PlaybackService.instance.isPlaying()));
+            } finally {
+                activity.onActivity(a -> PlaybackService.instance.release());
+                audio.abandonAudioFocus(other);
+            }
         }
     }
 

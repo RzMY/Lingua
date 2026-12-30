@@ -26,7 +26,7 @@ test('Android app lifecycle pauses only video frames and refreshes native time o
   assert.equal(h.audio.paused, false);
 });
 
-function harness(t, overrides = {}, { video: withVideo = false, reloadSource } = {}) {
+function harness(t, overrides = {}, { video: withVideo = false, reloadSource, deferSeek = false } = {}) {
   const dom = new JSDOM('<html><body></body></html>', { url: 'https://localhost/player.html', runScripts: 'outside-only', pretendToBeVisual: true });
   const w = dom.window, calls = [], chunks = [];
   w.Blob.prototype.arrayBuffer = function () {
@@ -72,6 +72,7 @@ function harness(t, overrides = {}, { video: withVideo = false, reloadSource } =
     currentTime: { get: () => visualPosition, set: (value) => {
       visualPosition = value; visualSeeking = true; seeks.push(value);
       const version = ++seekVersion;
+      if (deferSeek) return; // Chrome queues the events after the seeking flag changes.
       video.dispatchEvent(new w.Event('seeking'));
       queueMicrotask(() => {
         if (version !== seekVersion) return;
@@ -87,6 +88,7 @@ function harness(t, overrides = {}, { video: withVideo = false, reloadSource } =
   const audio = withVideo ? new w.NativeAudioTest.NativeVideo(bridge, video, reloadSource) : new w.NativeAudioTest.NativeAudio(bridge, reloadSource);
   t.after(async () => { await audio.release(); w.close(); });
   return { w, audio, video, bridge, calls, chunks, seeks,
+    finishSeek() { visualSeeking = false; video.dispatchEvent(new w.Event('seeked')); },
     frame: (position) => { visualPosition = position; },
     advance: (ms) => { now += ms; },
     state: () => state,
@@ -125,11 +127,11 @@ function setupSeekBar(h, platform = 'ios') {
   };
 }
 
-for (const video of [false, true]) {
-  test(`iOS ${video ? 'video' : 'audio'} scrubbing previews without playing the target twice`, async (t) => {
+for (const platform of ['ios', 'android']) for (const video of [false, true]) {
+  test(`${platform} ${video ? 'video' : 'audio'} scrubbing previews without playing the target twice`, async (t) => {
     const h = harness(t, {}, { video });
     await h.attach(); await h.audio.play(); await flush();
-    const { engine, point, commands } = setupSeekBar(h);
+    const { engine, point, commands } = setupSeekBar(h, platform);
     await point('pointerdown', 10);
     for (const x of [32, 45, 60]) {
       h.advance(100);
@@ -149,10 +151,10 @@ for (const video of [false, true]) {
     if (video) assert.deepEqual(h.seeks, [60]);
   });
 
-  test(`iOS paused ${video ? 'video' : 'audio'} uses the release coordinate and ignores cancelled drags`, async (t) => {
+  test(`${platform} paused ${video ? 'video' : 'audio'} uses the release coordinate and ignores cancelled drags`, async (t) => {
     const h = harness(t, {}, { video });
     await h.attach(); await flush();
-    const { engine, bar, point, commands } = setupSeekBar(h);
+    const { engine, bar, point, commands } = setupSeekBar(h, platform);
     for (const cancel of ['pointercancel', 'lostpointercapture']) {
       await point('pointerdown', 10);
       await point('pointermove', 20);
@@ -177,7 +179,9 @@ for (const video of [false, true]) {
     assert.equal(h.audio.paused, true);
     if (video) assert.deepEqual(h.seeks, [target]);
   });
+}
 
+for (const video of [false, true]) {
   test(`native ${video ? 'video' : 'audio'} pauses for learning panels and resumes through the bridge`, async (t) => {
     const h = harness(t, {}, { video });
     await h.attach(); await h.audio.play(); await flush();
@@ -229,9 +233,10 @@ test('iOS inline video holds its frame until the last native seek lands', async 
   assert.deepEqual(commands(), [['seek', 30], ['seek', 45]]);
 });
 
-test('Android keeps throttled live seeks while dragging', async (t) => {
+test('non-native playback keeps throttled live seeks while dragging', async (t) => {
   const h = harness(t);
   await h.attach();
+  h.audio.nativeAudio = false;
   const { point, commands } = setupSeekBar(h, 'android');
   await point('pointerdown', 5);
   await point('pointermove', 15);
@@ -1183,6 +1188,57 @@ test('iOS leaves the visual rate alone at pause and applies the latest rate on r
   await h.audio.play(); await flush();
   assert.equal(h.video.playbackRate, 1.5);
   assert.equal(h.audio.playbackRate, 1.5);
+});
+
+test('Android times each visual seek from the write, before queued seeking events', async (t) => {
+  const h = harness(t, {}, { video: true, deferSeek: true });
+  h.w.LinguaNative = { platform: 'android' };
+  await h.attach(); await flush();
+  let reloads = 0;
+  h.video.load = () => reloads++;
+  for (const position of [16, 4]) {
+    h.advance(3200);
+    h.audio.currentTime = position; await flush();
+    h.advance(9); h.emit({ position });
+    assert.equal(reloads, 0);
+    h.video.dispatchEvent(new h.w.Event('seeking'));
+    h.finishSeek();
+    assert.equal(h.video.currentTime, position);
+  }
+  assert.deepEqual(h.seeks, [16, 4]);
+  assert.equal(h.audio.paused, true);
+});
+
+test('Android recovers a genuinely stuck visual seek with a cooldown and leaves sound alone', async (t) => {
+  const h = harness(t, {}, { video: true, deferSeek: true });
+  h.w.LinguaNative = { platform: 'android' };
+  await h.attach(); await flush();
+  let reloads = 0, timer;
+  h.w.setTimeout = (run, delay) => (timer = { run, delay });
+  h.w.clearTimeout = id => { if (id === timer) timer = null; };
+  h.video.load = () => reloads++;
+  h.audio.currentTime = 12; await flush();
+  assert.equal(timer.delay, 2500);
+  h.advance(300); h.video.dispatchEvent(new h.w.Event('seeking'));
+  h.advance(2180); h.emit({ position: 12 });
+  assert.equal(reloads, 0);
+  h.advance(20); timer.run(); // No more native timeupdates while paused.
+  assert.equal(reloads, 1);
+  h.finishSeek();
+  h.audio.currentTime = 20; await flush();
+  assert.equal(timer.delay, 10000);
+  h.advance(3000); h.emit({ position: 20 });
+  assert.equal(reloads, 1);
+  h.advance(7100); h.emit({ position: 20 });
+  assert.equal(reloads, 2);
+  assert.equal(timer, null);
+  assert.equal(h.audio.currentTime, 20);
+  assert.equal(h.audio.paused, true);
+  assert.equal(h.calls.filter(([name]) => name === 'begin').length, 1);
+  h.finishSeek();
+  h.audio.currentTime = 25; await flush();
+  h.finishSeek();
+  assert.equal(timer, null, 'a completed seek retires the timeout');
 });
 
 test('a connected Android video still decodes during a paused seek without an inline cover', async (t) => {
