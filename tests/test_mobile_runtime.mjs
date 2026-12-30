@@ -25,11 +25,11 @@ async function harness(saved = {}, options = {}) {
   const { window } = dom;
   const values = new Map(Object.entries(saved));
   const calls = [], events = {}, presentations = [], systemBars = [], exports = new Map(), shares = [];
+  window.testReload = () => calls.push('reload');
   if (options.player) {
     window.document.body.innerHTML = '<div id="readerState" hidden></div>';
     Object.defineProperty(window.document, 'hidden', { configurable: true, value: false });
     window.performance.getEntriesByType = () => [{ type: options.player }];
-    window.testReload = () => calls.push('reload');
   }
   window.HTMLDialogElement.prototype.showModal = function () { this.open = true; };
   window.HTMLDialogElement.prototype.close = function () { this.open = false; this.dispatchEvent(new window.Event('close')); };
@@ -65,9 +65,11 @@ async function harness(saved = {}, options = {}) {
       deleteFile: async ({ path }) => { exports.delete(path); },
     }, Directory: { Cache: 'CACHE' }, Share: { share: async (value) => { shares.push(value); } },
   };
+  options.beforeStart?.(window);
   window.eval(code);
-  if (!options.development) await window.NativeTest.ready;
-  else await new Promise((resolve) => setImmediate(resolve));
+  if (options.pending) window.NativeTest.ready.catch(() => {});
+  else if (options.development) await new Promise((resolve) => setImmediate(resolve));
+  else await window.NativeTest.ready;
   return { window, values, calls, events, presentations, systemBars, exports, shares, close: () => window.close() };
 }
 const flush = () => new Promise((resolve) => setImmediate(resolve));
@@ -79,6 +81,150 @@ const updateManifest = { schema: 1, appId: 'app.linguatrack.mobile', nativeRevis
   version: 'b'.repeat(64), checksum: 'c'.repeat(64), bundle: `bundle-${'b'.repeat(64)}.zip`, size: 100 };
 const updateResponse = async () => ({ status: 200, data: updateManifest });
 const clickText = (h, text) => [...h.window.document.querySelectorAll('button')].find((b) => b.textContent === text).click();
+
+async function startWithFault(t, beforeStart, { saved = ownSaved, ...options } = {}) {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const h = await harness(saved, { platform: 'android', pending: true, ...options, beforeStart(w) {
+    w.setTimeout = globalThis.setTimeout;
+    w.clearTimeout = globalThis.clearTimeout;
+    w.console.error = w.console.warn = () => {};
+    w.localStorage.setItem('linguatrack.config.v1', JSON.stringify({ apiToken: 'keep' }));
+    beforeStart(w);
+  } });
+  t.after(h.close);
+  await flush();
+  return h;
+}
+
+for (const player of [undefined, 'navigate']) {
+  test(`Android ${player ? 'player' : 'home'} retries a lost initial preference callback and ignores its late result`, async (t) => {
+    const measures = [];
+    let reads = 0, finish;
+    const h = await startWithFault(t, (w) => {
+      w.performance.measure = (name) => measures.push(name);
+      const { get } = w.adapters.Preferences;
+      w.adapters.Preferences.get = (args) => args.key === 'lingua.native.state' && ++reads === 1
+        ? new Promise((resolve) => { finish = resolve; }) : get(args);
+    }, { player });
+    assert.equal(h.window.LinguaNative, undefined);
+    t.mock.timers.tick(499); await flush();
+    assert.equal(reads, 1);
+    t.mock.timers.tick(1); await flush();
+    assert.equal(reads, 2);
+    await h.window.NativeTest.ready;
+    assert.deepEqual(measures.slice(0, 2), ['lingua.startup.get.lingua.native.state.1', 'lingua.startup.get.lingua.native.state.2']);
+    assert.ok(!measures.join().includes(ownSource.ownUrl));
+    assert.equal(h.window.LinguaNative.target, ownSource.ownUrl);
+    finish({ value: null }); await flush();
+    t.mock.timers.tick(30000); await flush();
+    assert.equal(reads, 2);
+    assert.equal(h.values.get('lingua.native.state'), ownSaved['lingua.native.state']);
+    assert.equal(JSON.parse(h.window.localStorage.getItem('linguatrack.config.v1')).apiToken, 'keep');
+    assert.deepEqual(h.calls, []);
+    assert.equal(h.window.document.querySelector('dialog'), null);
+  });
+}
+
+for (const key of ['lingua.native.state', 'lingua.channel', 'lingua.own-url', 'lingua.development-url', 'lingua.target']) {
+  test(`unavailable ${key} blocks startup without writing defaults or accepting late results`, async (t) => {
+    const pending = [], writes = [];
+    const h = await startWithFault(t, (w) => {
+      const prefs = w.adapters.Preferences, get = prefs.get;
+      prefs.get = (args) => {
+        if (key === 'lingua.target' && args.key === 'lingua.channel') return Promise.resolve({ value: null });
+        if (args.key !== key) return get(args);
+        return new Promise((resolve) => pending.push(resolve));
+      };
+      prefs.set = async (args) => { writes.push(args.key); };
+      w.adapters.SplashScreen.hide = () => new Promise(() => {});
+    }, { player: 'navigate' });
+    const first = key === 'lingua.native.state' ? 500 : 2000;
+    t.mock.timers.tick(first); await flush();
+    assert.equal(pending.length, 2);
+    t.mock.timers.tick(3999 - first); await flush();
+    assert.equal(h.window.document.querySelector('dialog[open]'), null);
+    t.mock.timers.tick(1); await flush();
+    const box = h.window.document.querySelector('dialog[open]');
+    assert.match(box?.textContent || '', /超时.*重新加载/);
+    await assert.rejects(h.window.NativeTest.ready);
+    for (const resolve of pending) resolve({ value: null });
+    t.mock.timers.tick(60000); await flush();
+    assert.deepEqual(writes, []);
+    assert.equal(h.window.LinguaNative, undefined);
+    assert.equal(JSON.parse(h.window.localStorage.getItem('linguatrack.config.v1')).apiToken, 'keep');
+    assert.deepEqual(h.calls, []);
+    clickText(h, '重新加载');
+    assert.deepEqual(h.calls, ['reload']);
+  });
+}
+
+for (const key of ['lingua.native.state', 'lingua.own-url']) {
+  test(`rejected ${key} reads cannot be mistaken for empty state or an invalid URL`, async (t) => {
+    let reads = 0;
+    const h = await startWithFault(t, (w) => {
+      const { get } = w.adapters.Preferences;
+      w.adapters.Preferences.get = async (args) => {
+        if (args.key === key) { reads++; throw Error('bridge unavailable'); }
+        return get(args);
+      };
+    });
+    await assert.rejects(h.window.NativeTest.ready);
+    assert.equal(reads, 2);
+    assert.deepEqual(Object.fromEntries(h.values), ownSaved);
+    assert.deepEqual(h.calls, ['splash']);
+    assert.equal(h.window.LinguaNative, undefined);
+    assert.match(h.window.document.querySelector('dialog[open]').textContent, /重新加载/);
+  });
+}
+
+test('unsupported timing options never turn a successful startup operation into a failed one', async (t) => {
+  const h = await harness(ownSaved, { beforeStart(w) {
+    w.performance.measure = () => { throw Error('unsupported'); };
+  } });
+  t.after(h.close);
+  assert.equal(h.window.LinguaNative.target, ownSource.ownUrl);
+  assert.deepEqual(h.calls, []);
+});
+
+test('a stalled preference write is never replayed and cannot resume startup after failure', async (t) => {
+  const writes = [];
+  const h = await startWithFault(t, (w) => {
+    w.adapters.Preferences.set = () => new Promise((resolve) => writes.push(resolve));
+  });
+  t.mock.timers.tick(10000); await flush();
+  assert.equal(writes.length, 1);
+  assert.ok(h.window.document.querySelector('dialog[open]'));
+  await assert.rejects(h.window.NativeTest.ready);
+  writes[0](); await flush();
+  assert.equal(h.window.LinguaNative, undefined);
+  assert.deepEqual(h.calls, ['splash']);
+});
+
+test('a lost optional caption probe falls back and cannot overwrite a later successful probe', async (t) => {
+  let finish;
+  const captionPip = { addListener: async () => {}, capabilities: () => new Promise((resolve) => { finish = resolve; }) };
+  const h = await startWithFault(t, () => {}, { captionPip });
+  t.mock.timers.tick(5000); await flush();
+  assert.equal(h.window.LinguaNative?.captionPip, null);
+  captionPip.capabilities = async () => ({ supported: true });
+  await h.window.LinguaNative.refreshCaptionPip();
+  finish({ supported: false }); await flush();
+  assert.equal(h.window.LinguaNative.captionPip, captionPip);
+});
+
+test('a late bundle list cannot clear a pending update after startup has timed out', async (t) => {
+  let finish;
+  const state = JSON.stringify({ source: ownSource, pending: { id: 'pending', version: 'b'.repeat(64) } });
+  const h = await startWithFault(t, (w) => {
+    w.adapters.CapacitorUpdater.list = () => new Promise((resolve) => { finish = resolve; });
+  }, { saved: { ...ownSaved, 'lingua.native.state': state } });
+  t.mock.timers.tick(5000); await flush();
+  await assert.rejects(h.window.NativeTest.ready, /超时/);
+  finish({ bundles: [] }); await flush();
+  assert.equal(h.values.get('lingua.native.state'), state);
+  assert.equal(h.window.LinguaNative, undefined);
+  assert.deepEqual(h.calls, ['splash']);
+});
 
 test('only an unmounted iOS player with a lost session can restart its first navigation once', async (t) => {
   t.mock.timers.enable({ apis: ['setTimeout'] });

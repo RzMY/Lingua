@@ -44,10 +44,14 @@ async function getJson(url, signal) {
   if (response.status !== 200) throw Error(`更新服务暂时不可用（HTTP ${response.status}），请稍后重试`);
   return typeof response.data === 'string' ? JSON.parse(response.data) : response.data;
 }
-async function readSource() {
-  const get = async (key) => (await Preferences.get({ key })).value || '';
+async function preference(key) {
+  const { value } = await Preferences.get({ key });
+  if (value !== null && typeof value !== 'string') throw Error('无法读取应用设置');
+  return value || '';
+}
+async function sourcePreferences(get = preference) {
   const [channel, ownUrl, developmentUrl] = await Promise.all([get(CHANNEL_KEY), get(OWN_KEY), get(DEV_KEY)]);
-  return normalizeSource({ channel: channel || 'stable', ownUrl, developmentUrl });
+  return { channel, ownUrl, developmentUrl };
 }
 function clearImplicitBackendToken() {
   const raw = localStorage.getItem('linguatrack.config.v1');
@@ -248,8 +252,8 @@ async function exportFile(blob, name, signal) {
 // Capacitor on iOS clears plugin listeners on navigation. A cached document
 // keeps its JS listeners but needs a new native subscription before restoring
 // the player, in particular for the async completion of the initial seek.
-async function listen(plugin, name, handler) {
-  let subscription = await plugin.addListener(name, handler);
+async function listen(plugin, name, handler, label) {
+  let subscription = await startupStep(label, plugin.addListener(name, handler));
   if (Capacitor.getPlatform() !== 'ios') return;
   window.addEventListener('pageshow', (event) => {
     if (!event.persisted) return;
@@ -285,44 +289,78 @@ function watchPlayerStartup() {
   }, { repeat: true });
 }
 
+// Bound the individual bridge call, never initialize() as a whole. A late
+// reply must not resume migration, publish the bridge or import the page.
+async function startupStep(name, task, timeout = 5000) {
+  const start = performance.now();
+  let timer;
+  const expired = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(Error('应用启动超时，请重新加载页面。')), timeout);
+  });
+  try {
+    return await Promise.race([task, expired]);
+  } catch (error) {
+    console.warn('Native startup step failed', name, Math.round(performance.now() - start), 'ms');
+    throw error;
+  } finally {
+    clearTimeout(timer);
+    // Only fixed operation names and attempt numbers, never preference values.
+    try { performance.measure?.('lingua.startup.' + name, { start }); }
+    catch { /* Older WebViews may not support measure options. */ }
+  }
+}
+async function startupPreference(key) {
+  // A new read gets its own Capacitor callback. Never replay writes or navigation.
+  // Android can lose the first reply after navigation. Retry that call sooner
+  // while retaining the same overall allowance for a slow cold start.
+  const first = key === KEY && Capacitor.getPlatform() === 'android' ? 500 : 2000;
+  try { return await startupStep(`get.${key}.1`, preference(key), first); }
+  catch { return startupStep(`get.${key}.2`, preference(key), 4000 - first); }
+}
+
 async function initialize() {
   if (!Capacitor.isNativePlatform()) return;
   const style = node('style');
   style.textContent = nativeStyles;
   document.head.append(style); document.documentElement.classList.add('native-app');
+  const raw = await startupPreference(KEY);
   let state;
-  try { state = JSON.parse((await Preferences.get({ key: KEY })).value || '{}'); } catch { state = {}; }
+  try { state = JSON.parse(raw || '{}'); } catch { state = {}; }
   if (!state || typeof state !== 'object') state = {};
+  // Read the entire source before writing anything. A bridge failure is not
+  // an empty preference or an invalid address.
+  const saved = await sourcePreferences(startupPreference);
   // Existing self-hosted installations retain their source; new installs use stable with no dialog.
-  if (!(await Preferences.get({ key: CHANNEL_KEY })).value) {
-    const legacy = (await Preferences.get({ key: 'lingua.target' })).value;
+  if (!saved.channel) {
+    const legacy = await startupPreference('lingua.target');
     if (legacy) {
-      await Preferences.set({ key: OWN_KEY, value: legacy });
-      await Preferences.set({ key: CHANNEL_KEY, value: 'own' });
+      await startupStep('migrate.url', Preferences.set({ key: OWN_KEY, value: legacy }));
+      await startupStep('migrate.channel', Preferences.set({ key: CHANNEL_KEY, value: 'own' }));
+      saved.channel = 'own'; saved.ownUrl = legacy;
     }
   }
-  try { source = await readSource(); } catch { setStatus('分支地址无效，已使用正式分支；可在开发人员选项中修改'); }
+  try { source = normalizeSource(saved); } catch { setStatus('分支地址无效，已使用正式分支；可在开发人员选项中修改'); }
   if (source.channel === 'development') {
-    await NativeShell.openDevelopment({ url: source.developmentUrl });
+    await startupStep('openDevelopment', NativeShell.openDevelopment({ url: source.developmentUrl }));
     await new Promise(() => {});
   }
-  await Preferences.set({ key: PREVIOUS_CHANNEL_KEY, value: source.channel });
+  await startupStep('previousChannel', Preferences.set({ key: PREVIOUS_CHANNEL_KEY, value: source.channel }));
   target = source.channel === 'own' ? source.ownUrl : '';
   if (!state.source || sourceKey(state.source) !== sourceKey(source)) {
+    const { bundle } = await startupStep('updater.current', CapacitorUpdater.current());
     clearImplicitBackendToken();
-    state = { source, pending: null }; await save(state);
-    const { bundle } = await CapacitorUpdater.current();
+    state = { source, pending: null }; await startupStep('saveSource', save(state));
     if (bundle.id !== 'builtin') {
-      await CapacitorUpdater.reset();
+      await startupStep('updater.reset', CapacitorUpdater.reset());
       await new Promise(() => {});
     }
   }
-  const meta = await (await fetch('native-bundle.json')).json();
+  const meta = await startupStep('bundle', fetch('native-bundle.json').then(response => response.json()));
   version = meta.version;
   // On binary upgrade the plugin discards downloaded bundles; remove stale pending references too.
-  const { bundles } = state.pending ? await CapacitorUpdater.list() : { bundles: [] };
+  const { bundles } = state.pending ? await startupStep('updater.list', CapacitorUpdater.list()) : { bundles: [] };
   if (state.pending && (state.pending.version === version || !bundles.some((b) => b.id === state.pending.id && b.status !== 'error'))) {
-    state.pending = null; await save(state);
+    state.pending = null; await startupStep('clearPending', save(state));
   }
   manager = new UpdateManager({ updater: CapacitorUpdater,
     fetchManifest: (selected, signal) => fetchSourceManifest(selected, (url) => getJson(url, signal)),
@@ -332,9 +370,11 @@ async function initialize() {
   let speechAudio = null, speechVoices = [], speechPCM = false, speechExport = false;
   if (Capacitor.isPluginAvailable('SpeechAudio')) {
     try {
-      const capabilities = await SpeechAudio.capabilities();
+      // Android's system speech engine has its own 10 s initialization timeout.
+      const capabilities = await startupStep('speech.capabilities', SpeechAudio.capabilities(), 11000);
       if (capabilities.pcmVolume === true) {
-        await listen(SpeechAudio, 'stateChanged', (detail) => window.dispatchEvent(new CustomEvent('native-speech-state', { detail })));
+        await listen(SpeechAudio, 'stateChanged', (detail) =>
+          window.dispatchEvent(new CustomEvent('native-speech-state', { detail })), 'speech.listen');
         speechAudio = SpeechAudio;
         speechVoices = capabilities.voices || [];
         speechPCM = capabilities.externalPCM === true;
@@ -344,14 +384,15 @@ async function initialize() {
   }
   const audioPlayer = Capacitor.isPluginAvailable('AudioPlayer') ? AudioPlayer : null;
   if (audioPlayer) {
-    await listen(audioPlayer, 'stateChanged', (detail) => window.dispatchEvent(new CustomEvent('native-audio-state', { detail })));
+    await listen(audioPlayer, 'stateChanged', (detail) =>
+      window.dispatchEvent(new CustomEvent('native-audio-state', { detail })), 'audio.listen');
   }
   // Build 7 has audio only. Hot-updated JS must not send new video/volume
   // commands to that binary, even though the AudioPlayer plugin exists.
   let nativeVideoAudio = false, nativeMediaCache = false, libraryRecovery = null;
   if (audioPlayer) {
     try {
-      const capabilities = await audioPlayer.capabilities();
+      const capabilities = await startupStep('audio.capabilities', audioPlayer.capabilities());
       nativeVideoAudio = capabilities.videoAudio === true;
       nativeMediaCache = nativeVideoAudio && capabilities.sharedFileVersion === 1;
       if (capabilities.libraryRecovery === true) libraryRecovery = (options) => audioPlayer.libraryRecovery(options);
@@ -361,11 +402,14 @@ async function initialize() {
   let captionPip = null;
   const captionPluginAvailable = Capacitor.isPluginAvailable('CaptionPip');
   let captionProbe = null;
-  const refreshCaptionPip = () => {
+  const refreshCaptionPip = (startup = false) => {
     if (!captionPluginAvailable) return Promise.resolve();
     if (!captionProbe) captionProbe = (async () => {
-      try { captionPip = (await CaptionPip.capabilities()).supported === true ? CaptionPip : null; }
-      catch { captionPip = null; }
+      try {
+        const probe = CaptionPip.capabilities();
+        const capabilities = await (startup ? startupStep('caption.capabilities', probe) : probe);
+        captionPip = capabilities.supported === true ? CaptionPip : null;
+      } catch { captionPip = null; }
       if (window.LinguaNative) {
         window.LinguaNative.captionPip = captionPip;
         window.dispatchEvent(new Event('native-caption-capabilities'));
@@ -374,10 +418,11 @@ async function initialize() {
     return captionProbe;
   };
   if (captionPluginAvailable) {
-    await listen(CaptionPip, 'stateChanged', (detail) => window.dispatchEvent(new CustomEvent('native-caption-pip', { detail })));
-    await refreshCaptionPip();
+    await listen(CaptionPip, 'stateChanged', (detail) =>
+      window.dispatchEvent(new CustomEvent('native-caption-pip', { detail })), 'caption.listen');
+    await refreshCaptionPip(true);
   }
-  window.LinguaNative = {
+  const bridge = {
     target, settings, checkUpdates: () => check(true), exportFile, channel: source.channel, platform: Capacitor.getPlatform(),
     activityPip: Capacitor.getPlatform() === 'android' ? NativeMedia : null,
     captionPip,
@@ -428,7 +473,7 @@ async function initialize() {
   window.addEventListener('pagehide', () => { pageVisible = false; syncPresentation(); });
   window.addEventListener('pageshow', () => { pageVisible = true; syncPresentation(true); });
   syncPresentation();
-  await App.addListener('backButton', ({ canGoBack }) => {
+  await startupStep('app.back', App.addListener('backButton', ({ canGoBack }) => {
     if (updatePanel?.open) { if (!updating) updatePanel.close(); return; }
     if (panel?.open) { panel.close(); return; }
     const overlay = document.querySelector('.menu-scrim') || document.querySelector('.wc-scrim.is-open');
@@ -439,31 +484,42 @@ async function initialize() {
     if (explain && !explain.hidden) { document.getElementById('btnExplainClose')?.click(); return; }
     if (!window.dispatchEvent(new CustomEvent('native-back', { cancelable: true }))) return;
     if (canGoBack) history.back(); else App.minimizeApp();
-  });
+  }));
   await listen(App, 'appStateChange', async ({ isActive }) => {
+    if (!window.LinguaNative) return;
     window.dispatchEvent(new CustomEvent('native-app-state', { detail: { active: isActive } }));
     if (!isActive) return;
     syncPresentation(true);
     void refreshCaptionPip();
     try {
-      const changed = await readSource();
+      const changed = normalizeSource(await sourcePreferences());
       if (sourceKey(changed) !== sourceKey(source)) {
         setStatus('系统设置中的代码分支已更改，保存后切换');
         settings(changed);
       }
     } catch (error) { setStatus(errorMessage(error, '分支设置读取失败，请重新选择')); settings(); }
-  });
+  }, 'app.state');
   if (Capacitor.getPlatform() === 'android') {
-    await NativeMedia.addListener('pipChanged', (detail) => window.dispatchEvent(new CustomEvent('native-pip', { detail })));
+    await startupStep('media.pip', NativeMedia.addListener('pipChanged', (detail) =>
+      window.dispatchEvent(new CustomEvent('native-pip', { detail }))));
   }
+  window.LinguaNative = bridge;
   window.addEventListener('hashchange', () => { if (location.hash === '#native-settings') settings(); });
   stopStartup = watchPlayerStartup();
 }
-export const ready = initialize().catch(async (error) => {
+export const ready = initialize().catch((error) => {
   console.error('Native startup failed', error);
   // Keep the bundled recovery action independent of the application entry points.
-  const box = node('div', '应用启动失败：' + errorMessage(error, '请重启应用或恢复内置版本'));
-  box.append(button('恢复内置版本', () => CapacitorUpdater.reset())); document.body.append(box);
-  await SplashScreen.hide().catch(() => {});
+  const { box, heading } = dialog('native-startup', '应用启动失败');
+  box.classList.add('native-update');
+  box.addEventListener('cancel', (event) => event.preventDefault());
+  const note = node('p', errorMessage(error, '请重新加载页面，或恢复内置版本。'));
+  note.className = 'native-status'; note.dataset.nativeStatus = ''; note.setAttribute('role', 'alert');
+  const actions = node('div'); actions.className = 'native-actions';
+  const reload = button('重新加载', () => location.reload(), 'native-button native-button-primary');
+  reload.autofocus = true;
+  actions.append(button('恢复内置版本', () => CapacitorUpdater.reset()), reload);
+  box.append(heading, note, actions); document.body.append(box); box.showModal();
+  void SplashScreen.hide().catch(() => {});
   throw error;
 });
