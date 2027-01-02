@@ -30,6 +30,10 @@ public class PlaybackService extends Service {
     private AudioFocusRequest focusRequest;
     private AudioManager.OnAudioFocusChangeListener focusListener;
     private boolean resumeOnFocus, ready, playing, ended, seeking, foreground, appActive = true;
+    // An active seek holds the decoder paused. Keep an existing play session distinct
+    // from a new play request so a loop does not emit a pause/play pair.
+    private boolean pendingPlay;
+    private long activeSeekMs, targetSeekMs;
     private boolean repeatAll, waiting, releasing;
     private double loopStart = -1, loopEnd = -1;
     private float rate = 1, volume = 1;
@@ -44,12 +48,16 @@ public class PlaybackService extends Service {
     private final Runnable prepareTimeout = () -> fail("媒体准备超时");
     private final Runnable pulse = new Runnable() {
         @Override public void run() {
-            if (!ready) return;
-            if (playing && !seeking && loopEnd > loopStart && loopStart >= 0
-                && (position() >= loopEnd || position() < loopStart - .2)) seek(loopStart);
-            else if (appActive && playing) publish("timeupdate");
-            schedule();
+            if (!ready || !playing || seeking || !appActive) return;
+            publish("timeupdate");
+            handler.postDelayed(this, 250);
         }
+    };
+    private final Runnable loopBoundary = () -> {
+        if (!ready || !playing || seeking || waiting || loopStart < 0) return;
+        double now = position();
+        if (now < loopStart - .2 || (loopEnd < duration() && now >= loopEnd)) seek(loopStart);
+        else scheduleLoop(now);
     };
     private final BroadcastReceiver noisy = new BroadcastReceiver() {
         @Override public void onReceive(Context context, Intent intent) { pause(); }
@@ -90,9 +98,10 @@ public class PlaybackService extends Service {
     boolean isPlaying() { return playing; }
     double position() {
         if (!ready) return 0;
+        // Show the newest target, but never persist it until the final callback.
+        if (seeking) return targetSeekMs / 1000.0;
         double value = player.getCurrentPosition() / 1000.0;
-        // MediaPlayer can already report the target before onSeekComplete.
-        if (!seeking && value >= 0) confirmedPosition = value;
+        if (value >= 0) confirmedPosition = value;
         return value;
     }
     double duration() { return ready ? mediaDuration : 0; }
@@ -129,14 +138,22 @@ public class PlaybackService extends Service {
                 publish("loadedmetadata");
             });
             player.setOnSeekCompleteListener(mp -> {
-                if (player != expected) return;
-                seeking = false; publish("seeked"); schedule();
+                if (player != expected || !seeking) return;
+                if (activeSeekMs != targetSeekMs) {
+                    performSeek();
+                    return;
+                }
+                seeking = false;
+                publish("seeked");
+                if (playing || pendingPlay) {
+                    try { startPlayer(); }
+                    catch (RuntimeException error) { fail("无法恢复媒体播放：" + error.getMessage()); }
+                }
             });
             player.setOnCompletionListener(mp -> {
-                if (player != expected) return;
+                if (player != expected || seeking || !playing) return;
                 if (repeatAll || loopStart >= 0) {
                     seek(loopStart >= 0 ? loopStart : 0);
-                    if (playing) player.start();
                 } else {
                     playing = false; ended = true; abandonFocus(); publish("ended"); schedule();
                 }
@@ -151,7 +168,9 @@ public class PlaybackService extends Service {
             player.setOnInfoListener((mp, what, extra) -> {
                 if (player != expected) return false;
                 if (what == MediaPlayer.MEDIA_INFO_BUFFERING_START || what == MediaPlayer.MEDIA_INFO_BUFFERING_END) {
-                    waiting = what == MediaPlayer.MEDIA_INFO_BUFFERING_START; publish(waiting ? "waiting" : "playing");
+                    waiting = what == MediaPlayer.MEDIA_INFO_BUFFERING_START;
+                    publish(waiting ? "waiting" : playing && !seeking ? "playing" : "state");
+                    schedule();
                 }
                 return false;
             });
@@ -177,19 +196,26 @@ public class PlaybackService extends Service {
         // Explicit play during an interruption must obtain focus again.
         if (resumeOnFocus) abandonFocus();
         if (focusListener == null) requestFocus();
-        if (ended || position() >= duration() - .01) seek(0);
+        if (!seeking && (ended || position() >= duration() - .01)) seek(0);
         startPlayer();
     }
     private void startPlayer() {
-        ended = false; playing = true; resumeOnFocus = false;
+        if (!ready) return;
+        resumeOnFocus = false;
+        // Nonzero playback params can themselves start a prepared MediaPlayer.
+        if (seeking) { pendingPlay = true; return; }
+        pendingPlay = false;
         player.setPlaybackParams(new PlaybackParams().setSpeed(rate).setPitch(1));
-        player.start(); publish("play"); schedule();
+        player.start();
+        ended = false;
+        if (!playing) { playing = true; publish("play"); }
+        schedule();
     }
     void pause() { pause(false); }
     private void pause(boolean transientLoss) {
         if (!ready) return;
         if (player.isPlaying()) player.pause();
-        playing = false;
+        playing = pendingPlay = false;
         if (transientLoss) resumeOnFocus = true;
         else abandonFocus();
         publish("pause"); schedule();
@@ -204,7 +230,7 @@ public class PlaybackService extends Service {
                 } else if (change == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT
                         || change == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK) {
                     // Keep the request registered for GAIN, including repeated interruptions.
-                    if (playing) pause(true);
+                    if (playing || pendingPlay) pause(true);
                 } else if (change == AudioManager.AUDIOFOCUS_GAIN && resumeOnFocus) {
                     try { startPlayer(); } catch (RuntimeException ignored) { pause(); }
                 }
@@ -233,11 +259,23 @@ public class PlaybackService extends Service {
     }
     void seek(double time) {
         if (!ready || !Double.isFinite(time)) return;
-        long ms = Math.round(Math.max(0, Math.min(duration(), time)) * 1000);
-        seeking = true; ended = false;
-        if (Build.VERSION.SDK_INT >= 26) player.seekTo(ms, MediaPlayer.SEEK_CLOSEST);
-        else player.seekTo((int) ms);
-        publish("seeking");
+        targetSeekMs = Math.round(Math.max(0, Math.min(duration(), time)) * 1000);
+        ended = false;
+        if (!seeking) performSeek();
+        if (seeking) publish("seeking");
+    }
+    private void performSeek() {
+        // onSeekComplete has no request ID. Submit only one target at a time.
+        activeSeekMs = targetSeekMs;
+        try {
+            if (!seeking) {
+                cancelSchedule();
+                if (playing) player.pause();
+                seeking = true;
+            }
+            if (Build.VERSION.SDK_INT >= 26) player.seekTo(activeSeekMs, MediaPlayer.SEEK_CLOSEST);
+            else player.seekTo((int) activeSeekMs);
+        } catch (RuntimeException error) { fail("无法定位媒体：" + error.getMessage()); }
     }
     void control(String action) {
         try {
@@ -260,7 +298,7 @@ public class PlaybackService extends Service {
                 double value = data.optDouble("rate", 1);
                 if (!Double.isFinite(value) || value < .1 || value > 4) throw new IllegalArgumentException("播放速度无效");
                 rate = (float) value;
-                if (playing) player.setPlaybackParams(new PlaybackParams().setSpeed(rate).setPitch(1));
+                if (playing && !seeking) player.setPlaybackParams(new PlaybackParams().setSpeed(rate).setPitch(1));
                 publish("ratechange"); schedule(); break;
             case "volume":
                 volume = (float) Math.max(0, Math.min(1, data.optDouble("volume", 1)));
@@ -288,18 +326,33 @@ public class PlaybackService extends Service {
                 .putLong(MediaMetadata.METADATA_KEY_DURATION, (long) (duration() * 1000)).build());
             mediaSession.setPlaybackState(new PlaybackState.Builder().setActions(PlaybackState.ACTION_PLAY | PlaybackState.ACTION_PAUSE
                 | PlaybackState.ACTION_SEEK_TO | PlaybackState.ACTION_FAST_FORWARD | PlaybackState.ACTION_REWIND | PlaybackState.ACTION_STOP)
-                .setState(playing ? PlaybackState.STATE_PLAYING : PlaybackState.STATE_PAUSED, (long) (position() * 1000), playing ? rate : 0).build());
+                .setState(playing ? PlaybackState.STATE_PLAYING : PlaybackState.STATE_PAUSED, (long) (position() * 1000), playing && !seeking ? rate : 0).build());
             if (foreground) getSystemService(NotificationManager.class).notify(71, notification());
             for (Runnable listener : new ArrayList<>(listeners)) listener.run();
         }
         if (sink != null && (appActive || !"timeupdate".equals(event))) sink.accept(snapshot(event));
     }
-    private void schedule() {
+    private void cancelSchedule() {
         handler.removeCallbacks(pulse);
-        if (!ready || !playing) return;
+        handler.removeCallbacks(loopBoundary);
+    }
+    private void schedule() {
+        cancelSchedule();
+        if (!ready || !playing || seeking) return;
         if (appActive) handler.postDelayed(pulse, 250);
-        else if (loopEnd > loopStart && loopStart >= 0) handler.postDelayed(pulse,
-            Math.max(20, (long) ((loopEnd - position()) / rate * 1000)));
+        if (loopStart >= 0 && !waiting) scheduleLoop(position());
+    }
+    private void scheduleLoop(double now) {
+        if (now < loopStart - .2 || now > loopEnd) {
+            // A sentence change may deliver the seek ahead of the updated loop.
+            handler.postDelayed(loopBoundary, 250);
+        } else if (loopEnd < duration()) {
+            // Recheck the media clock on approach, accounting for decoder startup
+            // without relying on WebView updates. EOF belongs to onCompletion.
+            long remaining = (long) Math.ceil((loopEnd - now) * 1000 / rate);
+            long delay = remaining > 250 ? Math.max(remaining / 2, remaining - 250) : remaining;
+            handler.postDelayed(loopBoundary, Math.max(1, delay));
+        }
     }
     private PendingIntent actionIntent(String action) {
         Intent intent = new Intent(this, PlaybackService.class).setAction(action).putExtra("session", session);
@@ -325,7 +378,7 @@ public class PlaybackService extends Service {
     private void release(String failureCode) {
         if (releasing) return;
         releasing = true;
-        handler.removeCallbacks(pulse); handler.removeCallbacks(prepareTimeout);
+        cancelSchedule(); handler.removeCallbacks(prepareTimeout);
         Consumer<String> callback = preparation; preparation = null;
         if (callback != null) callback.accept("媒体准备已取消");
         if (ready) {
@@ -338,7 +391,7 @@ public class PlaybackService extends Service {
             terminalState.put("code", failureCode == null ? "AUDIO_STALE" : failureCode);
             if (failureCode != null && sink != null) sink.accept(terminalState);
         }
-        ready = playing = ended = seeking = waiting = false; repeatAll = false; loopStart = loopEnd = -1;
+        ready = playing = pendingPlay = ended = seeking = waiting = false; repeatAll = false; loopStart = loopEnd = -1;
         if (player != null) { player.release(); player = null; }
         if (fallbackSurface != null) { fallbackSurface.release(); fallbackSurface = null; }
         if (fallbackTexture != null) { fallbackTexture.release(); fallbackTexture = null; }

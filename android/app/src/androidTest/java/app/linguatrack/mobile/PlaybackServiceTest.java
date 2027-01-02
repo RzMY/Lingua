@@ -3,6 +3,7 @@ package app.linguatrack.mobile;
 import static org.junit.Assert.*;
 import android.content.*;
 import android.media.AudioManager;
+import android.media.MediaPlayer;
 import android.os.IBinder;
 import androidx.test.core.app.ActivityScenario;
 import androidx.test.platform.app.InstrumentationRegistry;
@@ -21,14 +22,196 @@ import org.junit.runner.RunWith;
 @RunWith(AndroidJUnit4.class)
 public class PlaybackServiceTest {
     private static File mediaFile(Context context) throws IOException {
+        return mediaFile(context, 20000);
+    }
+    private static File mediaFile(Context context, int durationMs) throws IOException {
         File file = File.createTempFile("test-playback-", ".wav", context.getCacheDir());
-        int samples = 8000 * 20;
+        int samples = 8 * durationMs;
         ByteBuffer bytes = ByteBuffer.allocate(44 + samples * 2).order(ByteOrder.LITTLE_ENDIAN);
         bytes.put("RIFF".getBytes()).putInt(36 + samples * 2).put("WAVEfmt ".getBytes()).putInt(16)
             .putShort((short) 1).putShort((short) 1).putInt(8000).putInt(16000).putShort((short) 2).putShort((short) 16)
             .put("data".getBytes()).putInt(samples * 2);
         try (FileOutputStream out = new FileOutputStream(file)) { out.write(bytes.array()); }
         return file;
+    }
+
+    private final LinkedBlockingQueue<JSObject> events = new LinkedBlockingQueue<>();
+
+    private void record(JSObject state) {
+        if (!"timeupdate".equals(state.getString("event"))) events.add(state);
+    }
+
+    private JSObject expect(String event) throws InterruptedException {
+        JSObject state = events.poll(5, TimeUnit.SECONDS);
+        assertNotNull("Missing " + event, state);
+        assertEquals(event, state.getString("event"));
+        return state;
+    }
+
+    private PlaybackService prepare(ActivityScenario<MainActivity> activity, int durationMs) throws Exception {
+        File file = mediaFile(InstrumentationRegistry.getInstrumentation().getTargetContext(), durationMs);
+        activity.onActivity(a -> {
+            PlaybackService service = PlaybackService.instance;
+            service.setSink(this::record);
+            service.prepare("seek-test", "Seek test", file, error -> assertNull(error));
+        });
+        expect("loadedmetadata");
+        return PlaybackService.instance;
+    }
+
+    // Inspect the real decoder separately from the service's logical play/pause state.
+    private static MediaPlayer decoder(PlaybackService service) throws Exception {
+        var field = PlaybackService.class.getDeclaredField("player");
+        field.setAccessible(true);
+        return (MediaPlayer) field.get(service);
+    }
+
+    private static void setRate(PlaybackService service, long revision, double speed) {
+        JSObject rate = new JSObject();
+        rate.put("action", "rate"); rate.put("revision", revision); rate.put("rate", speed);
+        service.command(rate);
+    }
+
+    @Test public void onlyTheLatestSeekCanStartPlaybackAtTheRequestedRate() throws Exception {
+        try (var activity = ActivityScenario.launch(MainActivity.class)) {
+            PlaybackService service = prepare(activity, 20000);
+            MediaPlayer player = decoder(service);
+            activity.onActivity(a -> {
+                service.seek(3);
+                service.play();
+                service.seek(6);
+                service.seek(9);
+                setRate(service, 1, 1.5);
+                assertFalse(player.isPlaying());
+                assertEquals(9, service.position(), .01);
+            });
+            expect("seeking"); expect("seeking"); expect("seeking");
+            assertTrue(expect("ratechange").optBoolean("seeking"));
+            assertEquals(9, expect("seeked").optDouble("position"), .1);
+            assertFalse(expect("play").optBoolean("seeking"));
+            activity.onActivity(a -> {
+                assertTrue(player.isPlaying());
+                assertEquals(1.5, player.getPlaybackParams().getSpeed(), .001);
+                service.seek(12);
+                setRate(service, 2, 2);
+                assertFalse(player.isPlaying());
+                service.pause();
+            });
+            expect("seeking"); expect("ratechange"); expect("pause");
+            assertTrue(expect("seeked").optBoolean("paused"));
+            activity.onActivity(a -> assertFalse(player.isPlaying()));
+        }
+    }
+
+    @Test public void focusGainDuringSeekWaitsAndPermanentLossCancelsPlay() throws Exception {
+        try (var activity = ActivityScenario.launch(MainActivity.class)) {
+            PlaybackService service = prepare(activity, 20000);
+            MediaPlayer player = decoder(service);
+            activity.onActivity(a -> service.play());
+            expect("play");
+            // Deliver focus changes on the seek's own looper turn to force the race.
+            var field = PlaybackService.class.getDeclaredField("focusListener");
+            field.setAccessible(true);
+            var focus = (AudioManager.OnAudioFocusChangeListener) field.get(service);
+            activity.onActivity(a -> {
+                service.seek(3);
+                focus.onAudioFocusChange(AudioManager.AUDIOFOCUS_LOSS_TRANSIENT);
+                focus.onAudioFocusChange(AudioManager.AUDIOFOCUS_GAIN);
+                assertFalse(player.isPlaying());
+            });
+            expect("seeking"); expect("pause"); expect("seeked"); expect("play");
+            activity.onActivity(a -> {
+                service.seek(6);
+                focus.onAudioFocusChange(AudioManager.AUDIOFOCUS_LOSS_TRANSIENT);
+                focus.onAudioFocusChange(AudioManager.AUDIOFOCUS_GAIN);
+                focus.onAudioFocusChange(AudioManager.AUDIOFOCUS_LOSS_TRANSIENT);
+                focus.onAudioFocusChange(AudioManager.AUDIOFOCUS_LOSS);
+                focus.onAudioFocusChange(AudioManager.AUDIOFOCUS_GAIN);
+            });
+            expect("seeking"); expect("pause"); expect("pause"); expect("pause");
+            assertTrue(expect("seeked").optBoolean("paused"));
+            activity.onActivity(a -> assertFalse(player.isPlaying()));
+        }
+    }
+
+    @Test public void pauseAndReplacementCancelDeferredPlay() throws Exception {
+        try (var activity = ActivityScenario.launch(MainActivity.class)) {
+            PlaybackService service = prepare(activity, 20000);
+            activity.onActivity(a -> { service.seek(4); service.play(); service.pause(); });
+            expect("seeking"); expect("pause");
+            assertTrue(expect("seeked").optBoolean("paused"));
+            File replacement = mediaFile(InstrumentationRegistry.getInstrumentation().getTargetContext());
+            activity.onActivity(a -> {
+                service.seek(7); service.play(); service.seek(9);
+                service.prepare("replacement", "Replacement", replacement, error -> assertNull(error));
+            });
+            expect("seeking"); expect("seeking"); expect("pause"); expect("loadedmetadata");
+            activity.onActivity(a -> service.seek(5));
+            expect("seeking");
+            JSObject state = expect("seeked");
+            assertEquals("replacement", state.getString("session"));
+            assertEquals(5, state.optDouble("position"), .1);
+            assertTrue(state.optBoolean("paused"));
+            activity.onActivity(a -> assertFalse(service.isPlaying()));
+        }
+    }
+
+    @Test public void replayWaitsForSeekCompletion() throws Exception {
+        try (var activity = ActivityScenario.launch(MainActivity.class)) {
+            PlaybackService service = prepare(activity, 900);
+            MediaPlayer player = decoder(service);
+            activity.onActivity(a -> service.play());
+            expect("play"); expect("ended");
+            activity.onActivity(a -> {
+                service.play();
+                assertFalse(player.isPlaying());
+            });
+            expect("seeking");
+            assertEquals(0, expect("seeked").optDouble("position"), .05);
+            assertFalse(expect("play").optBoolean("seeking"));
+
+            activity.onActivity(a -> service.pause());
+        }
+    }
+
+    @Test public void eofAndMidSentenceLoopsHoldPlaybackDuringSeek() throws Exception {
+        try (var activity = ActivityScenario.launch(MainActivity.class)) {
+            PlaybackService service = prepare(activity, 1200);
+            MediaPlayer player = decoder(service);
+            activity.onActivity(a -> service.seek(.35));
+            expect("seeking"); expect("seeked");
+            var beforeCallback = new LinkedBlockingQueue<Boolean>();
+            activity.onActivity(a -> {
+                service.setSink(state -> {
+                    if ("seeking".equals(state.getString("event"))) {
+                        // Sample after the completion handler returns, before onSeekComplete runs.
+                        service.handler.postAtFrontOfQueue(() -> beforeCallback.add(player.isPlaying()));
+                    }
+                    record(state);
+                });
+                JSObject loop = new JSObject();
+                loop.put("action", "loop"); loop.put("revision", 1);
+                loop.put("start", .35); loop.put("end", service.duration());
+                service.command(loop);
+                service.play();
+            });
+            expect("play");
+            for (int i = 0; i < 3; i++) {
+                expect("seeking");
+                assertEquals(Boolean.FALSE, beforeCallback.poll(5, TimeUnit.SECONDS));
+                assertEquals(.35, expect("seeked").optDouble("position"), .05);
+                activity.onActivity(a -> assertTrue(player.isPlaying()));
+                if (i == 0) {
+                    activity.onActivity(a -> {
+                        JSObject loop = new JSObject();
+                        loop.put("action", "loop"); loop.put("revision", 2);
+                        loop.put("start", .35); loop.put("end", .68);
+                        service.command(loop);
+                    });
+                } else if (i == 1) activity.onActivity(a -> service.setAppActive(false));
+            }
+            activity.onActivity(a -> { service.pause(); service.setAppActive(true); });
+        }
     }
 
     private static class Call extends PluginCall {
