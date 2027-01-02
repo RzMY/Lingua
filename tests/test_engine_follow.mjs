@@ -35,6 +35,27 @@ test('subtitle management suspension prevents late events from restarting the re
   assert.equal(engine.follow, true);
 });
 
+test('replacement subtitles re-anchor native repeat at the media clock or clear it in a gap', () => {
+  const loops = [];
+  const audio = { nativeAudio: true, currentTime: 17, setLoop: loop => loops.push(loop) };
+  const engine = new Engine({ audio, reader: { activeS: 1 } });
+  engine.setSuspended(true);
+  engine.attach({ S: 2, sStart: [0, 10], sEnd: [10, 30] });
+  engine.setRepeat(1);
+  const replacement = { S: 1, sStart: [12], sEnd: [20] };
+  engine.attach(replacement, { sameMedia: true });
+  assert.deepEqual(loops.at(-1), { all: false, start: 12, end: 20 });
+  assert.equal(engine.loopS, 0);
+  engine.attach({ S: 2, sStart: [0, 20], sEnd: [10, 30] }, { sameMedia: true });
+  assert.deepEqual(loops.at(-1), { all: false, start: null, end: null });
+  assert.equal(engine.loopS, -1);
+  assert.equal(engine.repeat, 0);
+  engine.setRepeat(2);
+  engine.attach(replacement, { sameMedia: true });
+  assert.deepEqual(loops.at(-1), { all: true, start: null, end: null });
+  assert.equal(audio.currentTime, 17);
+});
+
 test('hidden presentation parks rendering but keeps loop handling and resumes at the media clock', (t) => {
   let frames = 0;
   const old = globalThis.requestAnimationFrame;

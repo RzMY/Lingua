@@ -21,7 +21,7 @@ const { outputFiles } = await build({ stdin: { contents: `
 const html = await readFile(new URL('../web/player.html', import.meta.url), 'utf8');
 const flush = () => new Promise((resolve) => setImmediate(resolve));
 
-async function harness(t, kind = 'audio', { plain = false, favoriteTime } = {}) {
+async function harness(t, kind = 'audio', { plain = false, favoriteTime, position = 0 } = {}) {
   const dom = new JSDOM(html, { url: 'https://localhost/player.html?track=lesson&debug',
     runScripts: 'outside-only', pretendToBeVisual: true });
   const w = dom.window, doc = w.document, errors = [], calls = [];
@@ -78,7 +78,7 @@ async function harness(t, kind = 'audio', { plain = false, favoriteTime } = {}) 
   const api = w.PanelTest;
   w.localStorage.setItem('linguatrack.track.lesson', JSON.stringify({ tr: 0, card: 1 }));
   await api.put('tracks', 'lesson', { id: 'lesson', title: 'Lesson', lang: 'en', status: 'ready',
-    duration: 30, audio: { name: kind === 'video' ? 'lesson.mp4' : 'lesson.wav', type: `${kind}/test` } });
+    duration: 30, position, audio: { name: kind === 'video' ? 'lesson.mp4' : 'lesson.wav', type: `${kind}/test` } });
   await api.put('audio', 'lesson', new w.Blob(['fixture']));
   await api.put('data', 'lesson', { id: 'lesson', schemaVersion: 2, audio: { duration: 30 },
     lang: { code: 'en', spaceDelimited: true, layers: {}, layerOrder: [], features: ['card', 'pos'] },
@@ -433,17 +433,74 @@ test('word cards disabled, punctuation, sentence seeks and cancelled long presse
   assert.equal(h.calls.length, 0);
 });
 
-test('opening subtitle management clears pending resume before dismissing learning panels', async (t) => {
-  const h = await harness(t);
-  await h.media.play(); await h.open('explain');
+function openSubtitleManagement(h) {
   h.find('#btnDisplay').click();
   const manage = [...h.doc.querySelectorAll('.sheet button')]
     .find((button) => button.textContent.includes('字幕管理'));
   assert.ok(manage); manage.click();
   assert.equal(h.find('#setup').hidden, false);
+  assert.equal(h.w.LT.engine.suspended, true);
+}
+
+test('opening subtitle management clears pending resume before dismissing learning panels', async (t) => {
+  const h = await harness(t);
+  await h.media.play(); await h.open('explain');
+  openSubtitleManagement(h);
   assert.equal(h.find('#explainPanel').hidden, true);
   assert.equal(h.media.paused, true);
 });
+
+for (const [kind, repeat] of [['audio', 1], ['video', 2]]) {
+  test(`${kind}: returning from subtitle management keeps the live position and repeat mode`, async (t) => {
+    const h = await harness(t, kind, { position: 8 });
+    const { engine, track, reader, translator, vlist } = h.w.LT;
+    assert.equal(h.media.currentTime, 8);
+    await h.media.play();
+    h.media.currentTime = 24.56; h.frame();
+    for (let i = 0; i < repeat; i++) h.find('#btnRepeat').click();
+    h.find('#scroller').scrollTop = 120;
+    openSubtitleManagement(h);
+    await flush();
+    assert.equal((await h.api.get('tracks', 'lesson')).position, 24.6);
+    h.find('#btnBack').click();
+    await flush(); h.frame();
+    assert.equal(engine.suspended, false);
+    assert.equal(h.media.paused, true);
+    assert.equal(h.media.currentTime, 24.56);
+    assert.equal(engine.repeat, repeat);
+    assert.equal(engine.loopS, repeat === 1 ? 1 : -1);
+    assert.equal(h.find('#btnRepeat .tool-t').textContent, repeat === 1 ? '单句' : '全部');
+    assert.equal(h.w.LT.track, track);
+    assert.equal(h.w.LT.reader, reader);
+    assert.equal(h.w.LT.vlist, vlist);
+    assert.equal(h.w.LT.translator, translator);
+    assert.equal(h.find('#scroller').scrollTop, 120);
+    h.w.dispatchEvent(new h.w.Event('pagehide'));
+    await flush();
+    assert.equal((await h.api.get('tracks', 'lesson')).position, 24.6);
+  });
+}
+
+for (const phase of ['listen', 'speak']) {
+  test(`subtitle management suspends shadow practice during ${phase}`, async (t) => {
+    const h = await harness(t, 'audio', { position: 8 });
+    const { engine } = h.w.LT;
+    engine.setShadow(true);
+    h.media.currentTime = phase === 'listen' ? 6 : 10; h.frame();
+    const time = h.media.currentTime, hint = h.find('#hint').textContent;
+    assert.equal(engine.shadow, phase);
+    openSubtitleManagement(h);
+    h.advance(20000);
+    h.find('#btnBack').click();
+    await flush(); h.frame();
+    assert.equal(h.media.currentTime, time);
+    assert.equal(h.media.paused, true);
+    assert.equal(engine.shadow, phase);
+    assert.equal(engine.shadowS, 0);
+    assert.equal(h.find('#hint').textContent, hint);
+    assert.equal(h.find('#btnShadow').getAttribute('aria-pressed'), 'true');
+  });
+}
 
 test('leaving the playback page discards pending automatic resume', async (t) => {
   const h = await harness(t);

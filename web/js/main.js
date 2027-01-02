@@ -91,6 +91,7 @@ let videoReady = false;
 let videoPlayer = null;
 let audioPip = null;
 let setupOnBack = null;
+let readerScrollTop = 0;
 let editingSubtitle = false;
 let restoreFailed = false;
 let pageActive = true, pageCached = false, pageEpoch = 0;
@@ -115,7 +116,7 @@ function syncFollowAlign() {
   // Compact overlays leave more room below the active sentence for its extra layers.
   engine.followAlign = dom.app.classList.contains('has-video')
     && dom.app.classList.contains('is-immersive') ? 0.08 : FOLLOW_ALIGN;
-  if (vlist) {
+  if (vlist && dom.setup.hidden) {
     const single = dom.app.classList.contains('is-immersive');
     if (vlist.followSingle !== single) {
       vlist.followSingle = single;
@@ -155,6 +156,8 @@ function clearState() {
  * 参数, 换回一份 track.json, 由浏览器负责存。
  */
 function showSetup(onBack = null) {
+  // 字幕管理与阅读区共用滚动容器。补文件后可能在管理页内再次调用 showSetup。
+  if (dom.setup.hidden) readerScrollTop = dom.scroller.scrollTop;
   setupOnBack = onBack;
   player?.overlays.reset();
   audio.pause();
@@ -614,15 +617,33 @@ async function load(id, forceSetup) {
   return openTrack();
 }
 
-async function openTrack() {
+async function openTrack({ reuse = false } = {}) {
   setupOnBack = null;
   dom.setup.hidden = true;
-  dom.viewport.hidden = false;
+  dom.viewport.hidden = restoreFailed;
   syncVideoLayout();
   dom.setup.textContent = '';
   dom.player.hidden = false;
-  showState('正在加载…');
-  audio.pause();
+  if (!audio.paused) audio.pause();
+  if (reuse && track) {
+    // 仅退出字幕管理，继续使用原阅读区、媒体时钟和播放状态。
+    dom.scroller.scrollTop = readerScrollTop;
+    relayout(false);
+    wantVisible();
+  } else {
+    showState('正在加载…');
+    apply(await readTrack());
+  }
+  // A transcript can finish after a failed history restore. Keep its retry action.
+  if (!restoreFailed) showTrackState();
+  engine.setSuspended(false);
+  // Immersive video uses transforms to center these elements; preserve that layout.
+  enterView(dom.scroller, 'fade');
+  enterView(dom.player, 'fade');
+  return true;
+}
+
+async function readTrack() {
   let data = await trackData(record.id);
   if (!data || !Array.isArray(data.sentences)) {
     const saved = await transcriptBlob(record.id);
@@ -635,17 +656,15 @@ async function openTrack() {
     }
     data ||= plainTrack(record);
   }
-  apply(Track.fromData(data, objUrl));
-  engine.setSuspended(false);
-  // Immersive video uses transforms to center these elements; preserve that layout.
-  enterView(dom.scroller, 'fade');
-  enterView(dom.player, 'fade');
-  return true;
+  return Track.fromData(data, objUrl);
 }
 
 /** 用新曲目重建阅读区: Reader / VirtualList / Translator 都是一曲一份. */
 function apply(next) {
   player?.overlays.reset();
+  const savedPlace = entryFavorite && next.S ? favoritePosition(entryFavorite, next) : null;
+  const sameMedia = track?.id === next.id && !savedPlace;
+  if (sameMedia && Number.isFinite(audio.duration)) next.duration = audio.duration;
   track = next;
   document.documentElement.dataset.subtitleMode = next.raw.subtitleMode || 'analyzed';
   const title = (record && record.title) || next.title;
@@ -678,27 +697,26 @@ function apply(next) {
     onError: (msg) => toast('翻译失败：' + msg),
   });
 
-  dom.timeNow.textContent = '0:00';
+  dom.timeNow.textContent = fmtTime(audio.currentTime);
   dom.timeTotal.textContent = fmtTime(next.duration);
   dom.seek.setAttribute('aria-valuemax', (next.duration || 0).toFixed(1));
 
   metrics.sync(dom.viewport.clientWidth);
   vlist.reset(next.S);
   vlist.update(true);
-  engine.attach(next);
+  engine.attach(next, { sameMedia });
   paintRepeat();
   paintSpeed();
-  paintShadow('off', -1, 0);
-  //  上次停在哪儿由 library.js 记着: 这里把位置交给 player.js 决定要不要续播
-  const savedPlace = entryFavorite && next.S ? favoritePosition(entryFavorite, next) : null;
-  player.setTrack({ id: next.id, title, position: record?.position, startAt: savedPlace?.time });
-  if (!objUrl) player.suspendProgress(true);
+  paintShadow(engine.shadow, engine.shadowS, engine.speakUntil);
+  // 同一媒体换字幕不重新续播，也不打断尚未完成的首次定位。
+  if (!sameMedia) {
+    player.setTrack({ id: next.id, title, position: record?.position, startAt: savedPlace?.time });
+    if (!objUrl) player.suspendProgress(true);
+  }
   if (entryFavorite && next.S) {
     toast(savedPlace ? '已定位到收藏原文' : '字幕已变更，未找到收藏原文；收藏内容仍保留');
     entryFavorite = null;
   }
-  // A transcript can finish after a failed history restore. Keep its retry action.
-  if (!restoreFailed) showTrackState();
   dom.btnPin.disabled = !next.S;
   dom.btnExplain.disabled = !next.S || next.raw.subtitleMode === 'plain';
   syncTranslate();
@@ -725,8 +743,9 @@ function applyTranslations(batch) {
   }
   if (list.length) { videoPlayer?.refreshPip?.(); audioPip?.refresh(); }   // 小窗里的译文跟着补齐
   if (list.length) void explain.refreshTranslation();
-  if (!dom.setup.hidden || !list.length || !vlist) return;
+  if (!list.length || !vlist) return;
   if (document.documentElement.dataset.tr === '0') return;   // 没显示译文, 高度不变
+  if (!dom.setup.hidden) { pendingForce = true; return; }   // 阅读区恢复可见后再量译文高度
   vlist.invalidate(list);
   engine.markScrollDirty();
 }
@@ -760,10 +779,9 @@ function syncTranslate() {
 let pendingForce = false;
 
 const runRelayout = rafOnce(() => {
-  if (engine.presentationHidden) return;
+  if (!dom.setup.hidden || !track || !vlist || engine.presentationHidden) return;
   const force = pendingForce;
   pendingForce = false;
-  if (!dom.setup.hidden || !track || !vlist || engine.presentationHidden) return;
   syncFollowAlign();
   const changed = metrics.sync(dom.viewport.clientWidth);
   if (!changed && !force) { engine.markScrollDirty(); return; }
@@ -1217,7 +1235,7 @@ async function boot() {
   dom.btnBack.addEventListener('click', async () => {
     if (!dom.setup.hidden) {
       const onBack = setupOnBack;
-      await openTrack();
+      await openTrack({ reuse: true });
       onBack?.();
       return;
     }

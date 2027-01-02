@@ -17,6 +17,7 @@ const USER_SCROLL_HOLD = 2600; // ms: 手动滚动后暂停自动跟随
 const SCROLL_TAU = 150;        // ms: 自动滚动的缓动时间常数
 const IDLE_GRACE = 500;
 const CUE_EPS = 0.004;         // s: 见 _sync —— 补偿媒体元素的采样点对齐
+const END_EPS = 0.008;         // s: 循环/跟读判定句末的提前量
 
 export class Engine {
   constructor(ctx) {
@@ -29,6 +30,7 @@ export class Engine {
 
     this.follow = true;
     this.suspended = false;
+    this._suspendedAt = 0;
     this.presentationHidden = false;
     this.followAlign = FOLLOW_ALIGN;
     this.repeat = 0;          // 0 关 / 1 单句 / 2 全部
@@ -55,17 +57,26 @@ export class Engine {
     this._onFrame = this._frame.bind(this);
   }
 
-  attach(track) {
+  attach(track, { sameMedia = false } = {}) {
     this.track = track;
     this._sHint = this._wHint = -1;
     this._sec = -1;
     this._pct = -1;
     this._target = -1;
     this._needV = true;
-    this.repeat = 0;
-    this.loopS = -1;
+
+    // 重新分句后按媒体时钟定位。空档仍可显示上一句，但不能把它设为循环起点。
+    const t = sameMedia ? this.audio.currentTime : 0;
+    const i = sameMedia ? locate(track.sStart, track.S, t + CUE_EPS, -1) : -1;
+    if (this.follow && i >= 0 && this.vlist) this._write(this.vlist.scrollTargetFor(i, this.followAlign));
+    const anchor = i >= 0 && t < track.sEnd[i] - END_EPS ? i : -1;
+    if (!sameMedia || (this.repeat === 1 && anchor < 0)) this.repeat = 0;
+    this.loopS = this.repeat === 1 ? anchor : -1;
     this._syncNativeLoop();
-    this.shadow = 'off';
+    // 跟读倒计时属于旧示范，不能在新字幕上自动开始下一句。
+    this.shadowS = this.shadow === 'listen' ? anchor : -1;
+    if (this.shadowS < 0) this.shadow = 'off';
+    this.speakUntil = 0;
     this.kick();
   }
 
@@ -95,6 +106,9 @@ export class Engine {
   }
 
   setSuspended(on) {
+    if (this.suspended === on) return;
+    if (on) this._suspendedAt = performance.now();
+    else if (this.shadow === 'speak') this.speakUntil += performance.now() - this._suspendedAt;
     this.suspended = on;
     if (on) this.stop(); else this.kick();
   }
@@ -273,7 +287,7 @@ export class Engine {
     if (this.shadow !== 'off') { this._shadowStep(t, now); return; }
     if (this.repeat === 1 && this.loopS >= 0 && this.loopS < tr.S) {
       if (this.audio.nativeAudio) return; // Native boundary handling keeps looping in the background.
-      if (t >= tr.sEnd[this.loopS] - 0.008 || t < tr.sStart[this.loopS] - 0.2) {
+      if (t >= tr.sEnd[this.loopS] - END_EPS || t < tr.sStart[this.loopS] - 0.2) {
         this.seek(tr.sStart[this.loopS]);
       }
     }
@@ -284,7 +298,7 @@ export class Engine {
     const i = this.shadowS;
     if (i < 0 || i >= tr.S) { this.setShadow(false); return; }
     if (this.shadow === 'listen') {
-      if (t >= tr.sEnd[i] - 0.008) {
+      if (t >= tr.sEnd[i] - END_EPS) {
         this.audio.pause();
         this.seek(tr.sEnd[i]);
         const dur = Math.max(1.2, tr.sEnd[i] - tr.sStart[i]);
